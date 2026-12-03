@@ -75,6 +75,7 @@ void route(const json& j){
   json c=j.value("ctx",json::object()); ClassWindow* wp=winById(c.value("w",-1));
   if(t=="callResult"&&wp){ std::string m=c.value("m",""); auto& mu=wp->mu[m];
     mu.callResult=(j.value("ok",false)?"= ":"ERROR: ")+j.value("text","");
+              G.callResults[j.value("key","")]=mu.callResult;
     mu.callLog.push_back({mu.callResult,j.value("cls",""),{},{}}); return; }
   if(!wp) return;
   ClassWindow& w=*wp;
@@ -341,7 +342,7 @@ static void memberPanels(ClassWindow& w,const MethodInfo& m,const std::string& k
         {"h",w.handle},{"args",mu.callArgs.vals},
         {"ctx",{{"w",w.id},{"k","call"},{"m",key}}}});
     }
-    ImGui::TextWrapped("%s",mu.callResult.c_str());
+    ImGui::TextWrapped("%s",G.callResults.count(key)?G.callResults[key].c_str():mu.callResult.c_str());
     for(auto& e:mu.callLog) ImGui::TextDisabled("%s",e.text.c_str());
   }
   if(mu.patch){
@@ -405,8 +406,44 @@ static void fieldPanel(ClassWindow& w,const FieldInfo& f,const std::string& key)
     bridge::post({{"t","track"},{"id",key},{"cls",w.cls},{"member",f.n},{"isField",true},{"on",tr}});
   }
 }
+static void instanceWindow(ClassWindow& w){
+  ImGui::TextColored(ImColor(IM_COL32(120,220,255,255)),"INSTANCE #%lld",(long long)w.handle);
+  ImGui::SameLine();
+  if(ImGui::SmallButton("Refresh"))
+    bridge::post({{"t","info"},{"id",req()},{"cls",w.cls},{"h",w.handle},{"ctx",{{"w",w.id},{"k","info"}}}});
+  ImGui::TextDisabled("%s",w.cls.c_str());
+  ImGui::Separator();
+  ImGui::BeginChild("##ifields",ImVec2(-1,ImGui::GetContentRegionAvail().y*0.62f),true);
+  for(auto& f:w.fields){
+    if(f.st) continue;
+    std::string key=w.cls+"::"+f.n;
+    MemberUI& mu=w.mu[key];
+    if(mu.fieldVal.empty()) mu.fieldVal=f.v;
+    ImGui::PushID(key.c_str());
+    ImGui::TextColored(ImColor(typeCol(f.t)),"%s",f.t.c_str()); ImGui::SameLine();
+    ImGui::TextUnformatted(f.n.c_str());
+    ImGui::SetNextItemWidth(-80);
+    ImGui::InputText("##v",&mu.fieldVal);
+    ImGui::SameLine();
+    if(ImGui::SmallButton("Save"))
+      bridge::post({{"t","fieldSet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},{"val",mu.fieldVal}});
+    ImGui::PopID();
+  }
+  ImGui::EndChild();
+  if(ImGui::CollapsingHeader("Methods")){
+    for(auto& m:w.methods){
+      std::string key=w.cls+"::"+m.n+"#"+std::to_string(m.ov);
+      ImGui::PushID(key.c_str());
+      ImGui::TextColored(ImColor(typeCol(m.ret)),"%s",m.ret.c_str()); ImGui::SameLine();
+      bool open=ImGui::TreeNode(sigOf(m).c_str());
+      if(open){ memberPanels(w,m,key); ImGui::TreePop(); }
+      ImGui::PopID();
+    }
+  }
+}
 static void classWindow(ClassWindow& w){
   if(!w.loaded){ ImGui::TextDisabled("loading..."); return; }
+            if(w.handle!=0){ instanceWindow(w); return; }
   ImGui::SetNextItemWidth(-1); ImGui::InputText("filter members",w.mfilter,sizeof w.mfilter);
   if(ImGui::Button("Instances")) w.instPanel=!w.instPanel;
   ImGui::SameLine(); if(ImGui::SmallButton("close window")) w.open=false;
@@ -477,7 +514,7 @@ static void tabClasses(){
   for(auto& w:G.wins){
     if(!w.open) continue;
     std::string lab=w.title+"###w"+std::to_string(w.id);
-    if(ImGui::BeginTabItem(lab.c_str())){
+    if(ImGui::BeginTabItem(lab.c_str(),&w.open)){
       G.activeWin=w.id;
       if(w.isList) listWindow(w); else classWindow(w);
       ImGui::EndTabItem();
@@ -543,8 +580,10 @@ void draw(){
       if(ImGui::BeginTabItem("Script")){ tabScript(); ImGui::EndTabItem(); }
       if(ImGui::BeginTabItem("Classes")){ tabClasses(); ImGui::EndTabItem(); }
       ImGui::EndTabBar();
-    }
-    ImGui::End();
+            }
+            { ImVec2 wp=ImGui::GetWindowPos(), ws=ImGui::GetWindowSize();
+              g_mx0.store(wp.x); g_my0.store(wp.y); g_mx1.store(wp.x+ws.x); g_my1.store(wp.y+ws.y); }
+            ImGui::End();
   }
   if(g_detailOpen){ ImGui::OpenPopup("Call stack"); g_detailOpen=false; }
   if(ImGui::BeginPopupModal("Call stack",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){

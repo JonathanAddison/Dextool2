@@ -226,12 +226,15 @@ function dispatch(m){
   else if(t==='call'){
     try {
       const klass=Java.use(m.cls);
-      const ovf=klass[m.name].overloads[m.ov];
+      const ovs=klass[m.name].overloads; let ovi=m.ov;
+      if(ovi<0||!ovs[ovi]){ ovi=0; for(let i=0;i<ovs.length;i++){ if(ovs[i].argumentTypes.length===m.args.length){ ovi=i; break; } } }
+      const ovf=ovs[ovi];
+      send({t:'diag',msg:'call '+m.cls+'.'+m.name+' ov='+ovi+' h='+m.h});
       const recv=m.h?Java.cast(handles.get(m.h),klass):klass;
       const args=m.args.map((e,i)=>dec(e,ovf.argumentTypes[i].className,null));
       const r=ovf.apply(recv,args);
-      send({t:'callResult', ctx:m.ctx, ok:true, text:safeStr(r), cls:m.cls});
-    } catch(e){ send({t:'callResult', ctx:m.ctx, ok:false, text:''+e, cls:m.cls}); }
+      send({t:'callResult', ctx:m.ctx, key:m.cls+'::'+m.name+'#'+m.ov, ok:true, text:safeStr(r), cls:m.cls});
+    } catch(e){ send({t:'callResult', ctx:m.ctx, key:m.cls+'::'+m.name+'#'+m.ov, ok:false, text:''+e, cls:m.cls}); }
   }
   else if(t==='patch'){
     const r=m.rec;

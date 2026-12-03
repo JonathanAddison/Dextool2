@@ -19,6 +19,7 @@ static std::thread g_thr;
 static ImGuiContext* g_igui=nullptr;
 std::atomic<bool> g_menuOpen{false};
 std::atomic<float> g_tx0{0},g_ty0{0},g_tx1{0},g_ty1{0};
+std::atomic<float> g_mx0{0},g_my0{0},g_mx1{0},g_my1{0};
 std::atomic<unsigned long long> g_frames{0};
 
 static void renderMain(){
@@ -118,7 +119,8 @@ extern "C" __attribute__((visibility("default")))
 int tool_touch(int a,float x,float y){
   if(!g_run.load()) return 0;
   bool overToggle=(x>=g_tx0.load()&&x<=g_tx1.load()&&y>=g_ty0.load()&&y<=g_ty1.load());
-  bool consume=g_menuOpen.load()||overToggle;
+  bool overMenu=g_menuOpen.load()&&(x>=g_mx0.load()&&x<=g_mx1.load()&&y>=g_my0.load()&&y<=g_my1.load());
+  bool consume=overToggle||overMenu;
   if(consume&&(a==0||a==1||a==2||a==3)){ std::lock_guard<std::mutex> lk(g_evMtx); g_ev.push_back({a,x,y}); }
   return (consume?1:0)|((consume&&g_wantText.load())?2:0);
 }

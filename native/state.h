@@ -61,6 +61,7 @@ struct AppState {
   std::map<std::string, HookRec> hooks;
   std::map<std::string, TrackRec> tracks;
   std::deque<LogEntry> recordLog, monitorLog, scriptLog;
+            std::map<std::string,std::string> callResults;
   std::vector<std::pair<std::string,long long>> dumped;
   std::deque<std::pair<std::string,float>> toasts;
   Settings cfg; bool menuOpen=false, recorderOn=false, monitorOn=false;
@@ -70,6 +71,7 @@ struct AppState {
 inline AppState G;
 extern std::atomic<bool> g_menuOpen;
 extern std::atomic<float> g_tx0,g_ty0,g_tx1,g_ty1;
+extern std::atomic<float> g_mx0,g_my0,g_mx1,g_my1;
 extern std::atomic<unsigned long long> g_frames;
 
 namespace ui { void draw(); void openClass(const std::string& cls, long long h=0);
