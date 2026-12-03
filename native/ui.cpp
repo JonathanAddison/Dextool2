@@ -107,7 +107,7 @@ static void drawStack(const std::vector<StackFrame>& st){
     if(ImGui::Selectable(f.s.c_str())) openClass(f.c);
     ImGui::PopStyleColor(); }
 }
-static LogEntry g_detail; static bool g_detailOpen=false;
+static LogEntry g_detail; static bool g_detailOpen=false; static bool g_detailShow=false;
 static void drawLog(std::deque<LogEntry>& log,bool openCls){
   ImGui::BeginChild("##log",ImVec2(-1,220),true);
   int n=(int)log.size(); int start=std::max(0,n-150);
@@ -312,14 +312,18 @@ static void tabMonitor(){
     if(ImGui::Selectable(e.text.c_str())) G.monitorDetail=i;
   }
   ImGui::EndChild();
-  if(G.monitorDetail>=0&&G.monitorDetail<(int)G.monitorLog.size()&&ImGui::BeginPopupModal("Traffic detail",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-    auto& e=G.monitorLog[G.monitorDetail];
-    ImGui::TextWrapped("%s",e.raw.value("preview","").c_str());
-    ImGui::Separator(); drawStack(e.stack);
-    if(ImGui::Button("Close")){ ImGui::CloseCurrentPopup(); G.monitorDetail=-1; }
-    ImGui::EndPopup();
+  if(G.monitorDetail>=0&&G.monitorDetail<(int)G.monitorLog.size()){
+    bool mopen=true;
+    ImGui::SetNextWindowSize(ImVec2(430,330),ImGuiCond_FirstUseEver);
+    if(ImGui::Begin("Traffic detail",&mopen)){
+      auto& e=G.monitorLog[G.monitorDetail];
+      ImGui::TextWrapped("%s",e.raw.value("preview","").c_str());
+      ImGui::Separator(); drawStack(e.stack);
+      if(ImGui::Button("Close")) mopen=false;
+    }
+    ImGui::End();
+    if(!mopen) G.monitorDetail=-1;
   }
-  if(G.monitorDetail>=0) ImGui::OpenPopup("Traffic detail");
 }
 static void tabScript(){
   ImGui::InputTextMultiline("##src",G.scriptBuf,sizeof G.scriptBuf,ImVec2(-1,ImGui::GetContentRegionAvail().y*0.5f));
@@ -425,8 +429,11 @@ static void instanceWindow(ClassWindow& w){
     ImGui::SetNextItemWidth(-80);
     ImGui::InputText("##v",&mu.fieldVal);
     ImGui::SameLine();
-    if(ImGui::SmallButton("Save"))
+    if(ImGui::SmallButton("Save")){
       bridge::post({{"t","fieldSet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},{"val",mu.fieldVal}});
+      bridge::post({{"t","fieldGet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},
+                    {"ctx",{{"w",w.id},{"k","field"},{"m",key}}}});
+    }
     ImGui::PopID();
   }
   ImGui::EndChild();
@@ -585,11 +592,14 @@ void draw(){
               g_mx0.store(wp.x); g_my0.store(wp.y); g_mx1.store(wp.x+ws.x); g_my1.store(wp.y+ws.y); }
             ImGui::End();
   }
-  if(g_detailOpen){ ImGui::OpenPopup("Call stack"); g_detailOpen=false; }
-  if(ImGui::BeginPopupModal("Call stack",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
-    for(auto& f:g_detail.stack){ if(ImGui::Selectable(f.s.c_str())){ openClass(f.c); ImGui::CloseCurrentPopup(); } }
-    if(ImGui::Button("Close")) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
+  if(g_detailOpen){ g_detailShow=true; g_detailOpen=false; }
+  if(g_detailShow){
+    ImGui::SetNextWindowSize(ImVec2(400,300),ImGuiCond_FirstUseEver);
+    if(ImGui::Begin("Call stack",&g_detailShow)){
+      for(auto& f:g_detail.stack){ if(ImGui::Selectable(f.s.c_str())) openClass(f.c); }
+      if(ImGui::Button("Close")) g_detailShow=false;
+    }
+    ImGui::End();
   }
   float y=io.DisplaySize.y-30;
   for(auto it=G.toasts.begin();it!=G.toasts.end();){
