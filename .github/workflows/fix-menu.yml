@@ -1,4 +1,4 @@
-name: stage4-fixes
+name: stage5-stabilize
 on:
   workflow_dispatch:
 permissions:
@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fix first-show cast + IME text + touch consumption + crash logs
+      - name: Idempotent overlay + retain wrappers + abort-message hook
         run: |
           python3 - <<'PY'
           import sys
@@ -22,94 +22,44 @@ jobs:
               else:
                   print('MISS',path,repr(old[:70])); sys.exit(1)
 
-          # ---- overlay: cast Field.get(Object) -> Map ----
-          rep('agent/overlay.js','const map=f.get(at);',
-              "const map=Java.cast(f.get(at), Java.use('java.util.Map'));")
-          # ---- overlay: real Java toString via String.valueOf ----
-          rep('agent/overlay.js','const s=jstrToJs(ed.toString());',
-              "const s=jstrToJs(Java.use('java.lang.String').valueOf(ed));")
+          # attach: idempotent per decor + retain decor
+          rep('agent/overlay.js',
+          """              diag('attach');
+              detach();
+              const N=natives();
+              const decor=activity.getWindow().getDecorView();
+              currentDecor=decor;""",
+          """              const decor=activity.getWindow().getDecorView();
+              if(currentDecor && overlayView && currentDecor.equals(decor)){ diag('already attached'); return; }
+              diag('attach');
+              detach();
+              const N=natives();
+              currentDecor=Java.retain(decor);""")
+          # retain view/proxy so handles stay valid across scopes
+          rep('agent/overlay.js','overlayView=v;','overlayView=Java.retain(v);')
+          rep('agent/overlay.js','proxy=ET.$new(activity);','proxy=Java.retain(ET.$new(activity));')
+          # do not churn on pause/destroy; surfaceDestroyed handles renderer stop
+          rep('agent/overlay.js','onActivityPaused(a){ detach(); },','onActivityPaused(a){},')
+          rep('agent/overlay.js','onActivityDestroyed(a){ detach(); }','onActivityDestroyed(a){}')
+          # stop retry once attached
+          rep('agent/overlay.js','if(n++>=6) return;',
+              'if(n++>=6 || (currentDecor&&overlayView)) return;')
 
-          # ---- core: fast formatting (no JNI under JS lock) for record ----
-          rep('agent/core.js',"function safeStr(o){ try { return ''+o; } catch(e){ return '<obj>'; } }",
-              """function safeStr(o){ try { return ''+o; } catch(e){ return '<obj>'; } }
-          function fastStr(v){
-            if(v===null||v===undefined) return ''+v;
-            const t=typeof v;
-            if(t==='number'||t==='boolean'||t==='string') return ''+v;
-            if(v.$className) return '<'+v.$className+'>';
-            return '<obj>';
-          }""")
-          rep('agent/core.js',"const a = args.map(safeStr).join(', ');",
-              "const fmt=(ch==='record')?fastStr:safeStr;\n    const a = args.map(fmt).join(', ');")
-          rep('agent/core.js',"-> '+safeStr(ret)","-> '+fmt(ret)")
-
-          # ---- state: shared input/render globals ----
-          rep('native/state.h','inline AppState G;',
-              """inline AppState G;
-          extern std::atomic<bool> g_menuOpen;
-          extern std::atomic<float> g_tx0,g_ty0,g_tx1,g_ty1;
-          extern std::atomic<unsigned long long> g_frames;""")
-
-          # ---- renderer: define globals + heartbeat ----
-          rep('native/renderer.cpp','static ImGuiContext* g_igui=nullptr;',
-              """static ImGuiContext* g_igui=nullptr;
-          std::atomic<bool> g_menuOpen{false};
-          std::atomic<float> g_tx0{0},g_ty0{0},g_tx1{0},g_ty1{0};
-          std::atomic<unsigned long long> g_frames{0};""")
-          rep('native/renderer.cpp','while(g_run.load()){',
-              'while(g_run.load()){\n    g_frames.fetch_add(1);')
-
-          # ---- renderer: consume touch by menuOpen/toggle rect, not stale hover ----
-          rep('native/renderer.cpp',
-          """int tool_touch(int a,float x,float y){
-            if(!g_run.load()) return 0;
-            if(a==0||a==1||a==2||a==3){ std::lock_guard<std::mutex> lk(g_evMtx); g_ev.push_back({a,x,y}); }
-            return (g_capture.load()?1:0)|(g_wantText.load()?2:0);
-          }""",
-          """int tool_touch(int a,float x,float y){
-            if(!g_run.load()) return 0;
-            bool overToggle=(x>=g_tx0.load()&&x<=g_tx1.load()&&y>=g_ty0.load()&&y<=g_ty1.load());
-            bool consume=g_menuOpen.load()||overToggle;
-            if(consume&&(a==0||a==1||a==2||a==3)){ std::lock_guard<std::mutex> lk(g_evMtx); g_ev.push_back({a,x,y}); }
-            return (consume?1:0)|((consume&&g_wantText.load())?2:0);
-          }""")
-
-          # ---- ui: publish menuOpen + toggle rect ----
-          rep('native/ui.cpp','io.FontGlobalScale=G.cfg.fontScale;',
-              'io.FontGlobalScale=G.cfg.fontScale;\n            g_menuOpen.store(G.menuOpen);')
-          rep('native/ui.cpp','ImVec2 p=ImGui::GetItemRectMin();',
-              """ImVec2 p=ImGui::GetItemRectMin();
-            ImVec2 pmx=ImGui::GetItemRectMax();
-            g_tx0.store(p.x); g_ty0.store(p.y); g_tx1.store(pmx.x); g_ty1.store(pmx.y);""")
-
-          # ---- diag: watchdog + stronger crash ----
-          rep('native/diag.cpp','#include <vector>',
-              '#include <vector>\n#include <atomic>\n#include <ucontext.h>\nextern std::atomic<unsigned long long> g_frames;')
-          rep('native/diag.cpp','static void crashHandler(int sig,siginfo_t* si,void*){',
-              'static void crashHandler(int sig,siginfo_t* si,void* ucptr){')
-          rep('native/diag.cpp','n=snprintf(b,sizeof b,"build %s\\n",fp); write(fd,b,n);',
-              """n=snprintf(b,sizeof b,"build %s\\n",fp); write(fd,b,n);
-              n=snprintf(b,sizeof b,"si_code %d\\n",si->si_code); write(fd,b,n);
-              ucontext_t* uc=(ucontext_t*)ucptr;
-              if(uc){
-          #if defined(__aarch64__)
-                for(int i=0;i<31;i++){ n=snprintf(b,sizeof b,"x%d=%016llx\\n",i,(unsigned long long)uc->uc_mcontext.regs[i]); write(fd,b,n); }
-                n=snprintf(b,sizeof b,"sp=%016llx pc=%016llx pstate=%016llx\\n",(unsigned long long)uc->uc_mcontext.sp,(unsigned long long)uc->uc_mcontext.pc,(unsigned long long)uc->uc_mcontext.pstate); write(fd,b,n);
-          #elif defined(__arm__)
-                n=snprintf(b,sizeof b,"pc=%08lx lr=%08lx sp=%08lx cpsr=%08lx\\n",(unsigned long)uc->uc_mcontext.arm_pc,(unsigned long)uc->uc_mcontext.arm_lr,(unsigned long)uc->uc_mcontext.arm_sp,(unsigned long)uc->uc_mcontext.arm_cpsr); write(fd,b,n);
-          #endif
-              }
-              int st=open("/proc/self/status",O_RDONLY);
-              if(st>=0){ char sb[2048]; ssize_t r; while((r=read(st,sb,sizeof sb))>0) write(fd,sb,r); close(st); }""")
-          rep('native/diag.cpp','std::thread([]{ for(int i=0;i<8 && !g_pubDone;i++){ usleep(i==0?1500000:5000000); publishAll(); } }).detach();',
-              """std::thread([]{ for(int i=0;i<8 && !g_pubDone;i++){ usleep(i==0?1500000:5000000); publishAll(); } }).detach();
-            std::thread([]{ unsigned long long last=0; int stuck=0; while(true){ usleep(2000000); unsigned long long f=g_frames.load(); if(f==last){ if(++stuck==3) log("WATCHDOG render stall frames=%llu",f); } else stuck=0; last=f; } }).detach();""")
+          # capture abort reason before SIGABRT
+          rep('agent/index.js',"diag('agent top-level');",
+          """try{
+            const sm=Module.findExportByName('libc.so','android_set_abort_message');
+            if(sm) Interceptor.attach(sm,{onEnter(a){ try{ send({t:'diag',msg:'ABORT_MSG '+a[0].readCString()}); }catch(e){} }});
+            const ab=Module.findExportByName('libc.so','abort');
+            if(ab) Interceptor.attach(ab,{onEnter(){ try{ send({t:'diag',msg:'ABORT called'}); }catch(e){} }});
+          }catch(e){}
+          diag('agent top-level');""")
           print('PATCHES OK')
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add agent native
-          git diff --cached --quiet || { git commit -m "stage4: activity Map cast, IME String.valueOf, touch consumption, fast record fmt, crash regs+watchdog [skip ci]"; git push; }
+          git add agent
+          git diff --cached --quiet || { git commit -m "stage5: idempotent overlay, retain wrappers, abort-message capture [skip ci]"; git push; }
 
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
@@ -193,7 +143,7 @@ jobs:
       - name: Upload clean artifact (3 files only)
         uses: actions/upload-artifact@v4
         with:
-          name: libtool-stage4
+          name: libtool-stage5
           path: |
             out/tooltest.apk
             out/libtool-arm64-v8a.so
