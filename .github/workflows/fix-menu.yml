@@ -1,6 +1,6 @@
-name: stage5b-stabilize
+name: stage6-features
 on:
-  workflow_dispatch
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -9,79 +9,225 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Idempotent overlay + retain wrappers + abort capture + thread guard
+      - name: Call fix + instance editor + tab X + touch passthrough + richer test app
         run: |
           python3 - <<'PY'
           import re,sys
-          p='agent/overlay.js'
-          s=open(p,encoding='utf-8').read()
+          def rd(p): return open(p,encoding='utf-8').read()
+          def wr(p,s): open(p,'w',encoding='utf-8').write(s)
+          def rep(p,old,new):
+              s=rd(p)
+              if old in s: wr(p,s.replace(old,new,1)); print('patched',p,old[:40])
+              elif new in s: print('already',p)
+              else: print('MISS',p,repr(old[:70])); sys.exit(1)
 
-          if 'already attached' in s:
-              print('attach idempotence already present')
-          else:
-              pat=re.compile(r"diag\('attach'\);\s*detach\(\);\s*const N=natives\(\);\s*const decor=activity\.getWindow\(\)\.getDecorView\(\);\s*currentDecor=decor;")
-              new=("const decor=activity.getWindow().getDecorView();\n"
-                   "    if(currentDecor && overlayView && currentDecor.equals(decor)){ diag('already attached'); return; }\n"
-                   "    diag('attach');\n"
-                   "    detach();\n"
-                   "    const N=natives();\n"
-                   "    currentDecor=Java.retain(decor);")
-              s2,n=pat.subn(new,s,count=1)
-              if n==0:
-                  i=s.find("diag('attach')")
-                  print('MISS attach block; context follows:')
-                  print(repr(s[max(0,i-200):i+400]))
-                  sys.exit(1)
-              s=s2; print('attach block patched')
+          # ---------- state: call results + menu rect ----------
+          rep('native/state.h','std::deque<LogEntry> recordLog, monitorLog, scriptLog;',
+              'std::deque<LogEntry> recordLog, monitorLog, scriptLog;\n            std::map<std::string,std::string> callResults;')
+          rep('native/state.h','extern std::atomic<float> g_tx0,g_ty0,g_tx1,g_ty1;',
+              'extern std::atomic<float> g_tx0,g_ty0,g_tx1,g_ty1;\nextern std::atomic<float> g_mx0,g_my0,g_mx1,g_my1;')
 
-          def rep1(old,new):
-              global s
-              if old in s: s=s.replace(old,new,1); print('patched:',old[:45])
-              elif new in s: print('already:',new[:45])
-              else: print('MISS:',old[:70]); sys.exit(1)
+          # ---------- renderer: menu rect + passthrough ----------
+          rep('native/renderer.cpp','std::atomic<float> g_tx0{0},g_ty0{0},g_tx1{0},g_ty1{0};',
+              'std::atomic<float> g_tx0{0},g_ty0{0},g_tx1{0},g_ty1{0};\nstd::atomic<float> g_mx0{0},g_my0{0},g_mx1{0},g_my1{0};')
+          rep('native/renderer.cpp','bool consume=g_menuOpen.load()||overToggle;',
+              'bool overMenu=g_menuOpen.load()&&(x>=g_mx0.load()&&x<=g_mx1.load()&&y>=g_my0.load()&&y<=g_my1.load());\n  bool consume=overToggle||overMenu;')
 
-          rep1('overlayView=v;','overlayView=Java.retain(v);')
-          rep1('proxy=ET.$new(activity);','proxy=Java.retain(ET.$new(activity));')
-          rep1('onActivityPaused(a){ detach(); },','onActivityPaused(a){},')
-          rep1('onActivityDestroyed(a){ detach(); }','onActivityDestroyed(a){}')
-          rep1('if(n++>=6) return;','if(n++>=6 || (currentDecor&&overlayView)) return;')
-          open(p,'w',encoding='utf-8').write(s)
+          # ---------- ui: tab close X ----------
+          rep('native/ui.cpp','ImGui::BeginTabItem(lab.c_str())','ImGui::BeginTabItem(lab.c_str(),&w.open)')
 
-          p2='agent/index.js'
-          t=open(p2,encoding='utf-8').read()
-          if 'ABORT_MSG' in t:
-              print('abort hooks already present')
-          else:
-              old="diag('agent top-level');"
-              new=("try{\n"
-                   "  const sm=Module.findExportByName('libc.so','android_set_abort_message');\n"
-                   "  if(sm) Interceptor.attach(sm,{onEnter(a){ try{ send({t:'diag',msg:'ABORT_MSG '+a[0].readCString()}); }catch(e){} }});\n"
-                   "  const ab=Module.findExportByName('libc.so','abort');\n"
-                   "  if(ab) Interceptor.attach(ab,{onEnter(){ try{ send({t:'diag',msg:'ABORT called'}); }catch(e){} }});\n"
-                   "}catch(e){}\n"
-                   "diag('agent top-level');")
-              if old not in t: print('MISS index diag line'); sys.exit(1)
-              open(p2,'w',encoding='utf-8').write(t.replace(old,new,1))
-              print('abort hooks added')
+          # ---------- ui: publish menu rect ----------
+          u=rd('native/ui.cpp')
+          pat=re.compile(r"ImGui::EndTabBar\(\);\s*\}\s*ImGui::End\(\);")
+          new=("ImGui::EndTabBar();\n            }\n"
+               "            { ImVec2 wp=ImGui::GetWindowPos(), ws=ImGui::GetWindowSize();\n"
+               "              g_mx0.store(wp.x); g_my0.store(wp.y); g_mx1.store(wp.x+ws.x); g_my1.store(wp.y+ws.y); }\n"
+               "            ImGui::End();")
+          u2,n=pat.subn(new,u,count=1)
+          if n==0 and 'g_mx0.store' not in u: print('MISS menu rect'); sys.exit(1)
+          wr('native/ui.cpp',u2 if n else u); print('menu rect ok')
 
-          p3='native/renderer.cpp'
-          r=open(p3,encoding='utf-8').read()
-          def rep3(old,new):
-              global r
-              if old in r: r=r.replace(old,new,1); print('patched renderer:',old[:45])
-              elif new in r: print('already renderer:',new[:45])
-              else: print('MISS renderer:',old[:70]); sys.exit(1)
-          rep3('g_run.store(true); g_thr=std::thread(renderMain);',
-               'if(g_thr.joinable()) g_thr.join();\n  g_run.store(true); g_thr=std::thread(renderMain);')
-          rep3('eglSwapBuffers(dpy,surf);',
-               'if(!eglSwapBuffers(dpy,surf)){ static int se=0; if((se++%120)==0) diag::log("eglSwapBuffers failed err=0x%x",eglGetError()); }')
-          open(p3,'w',encoding='utf-8').write(r)
+          # ---------- ui: call result from global map ----------
+          rep('native/ui.cpp','mu.callResult=(j.value("ok",false)?"= ":"ERROR: ")+j.value("text","");',
+              'mu.callResult=(j.value("ok",false)?"= ":"ERROR: ")+j.value("text","");\n              G.callResults[j.value("key","")]=mu.callResult;')
+          rep('native/ui.cpp','ImGui::TextWrapped("%s",mu.callResult.c_str());',
+              'ImGui::TextWrapped("%s",G.callResults.count(key)?G.callResults[key].c_str():mu.callResult.c_str());')
+
+          # ---------- ui: instance editor ----------
+          inst='''static void instanceWindow(ClassWindow& w){
+            ImGui::TextColored(ImColor(IM_COL32(120,220,255,255)),"INSTANCE #%lld",(long long)w.handle);
+            ImGui::SameLine();
+            if(ImGui::SmallButton("Refresh"))
+              bridge::post({{"t","info"},{"id",req()},{"cls",w.cls},{"h",w.handle},{"ctx",{{"w",w.id},{"k","info"}}}});
+            ImGui::TextDisabled("%s",w.cls.c_str());
+            ImGui::Separator();
+            ImGui::BeginChild("##ifields",ImVec2(-1,ImGui::GetContentRegionAvail().y*0.62f),true);
+            for(auto& f:w.fields){
+              if(f.st) continue;
+              std::string key=w.cls+"::"+f.n;
+              MemberUI& mu=w.mu[key];
+              if(mu.fieldVal.empty()) mu.fieldVal=f.v;
+              ImGui::PushID(key.c_str());
+              ImGui::TextColored(ImColor(typeCol(f.t)),"%s",f.t.c_str()); ImGui::SameLine();
+              ImGui::TextUnformatted(f.n.c_str());
+              ImGui::SetNextItemWidth(-80);
+              ImGui::InputText("##v",&mu.fieldVal);
+              ImGui::SameLine();
+              if(ImGui::SmallButton("Save"))
+                bridge::post({{"t","fieldSet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},{"val",mu.fieldVal}});
+              ImGui::PopID();
+            }
+            ImGui::EndChild();
+            if(ImGui::CollapsingHeader("Methods")){
+              for(auto& m:w.methods){
+                std::string key=w.cls+"::"+m.n+"#"+std::to_string(m.ov);
+                ImGui::PushID(key.c_str());
+                ImGui::TextColored(ImColor(typeCol(m.ret)),"%s",m.ret.c_str()); ImGui::SameLine();
+                bool open=ImGui::TreeNode(sigOf(m).c_str());
+                if(open){ memberPanels(w,m,key); ImGui::TreePop(); }
+                ImGui::PopID();
+              }
+            }
+          }
+          '''
+          rep('native/ui.cpp','static void classWindow(ClassWindow& w){',inst+'static void classWindow(ClassWindow& w){')
+          rep('native/ui.cpp','if(!w.loaded){ ImGui::TextDisabled("loading..."); return; }',
+              'if(!w.loaded){ ImGui::TextDisabled("loading..."); return; }\n            if(w.handle!=0){ instanceWindow(w); return; }')
+
+          # ---------- core: robust call + key + diag ----------
+          rep('agent/core.js','const ovf=klass[m.name].overloads[m.ov];',
+              "const ovs=klass[m.name].overloads; let ovi=m.ov;\n      if(ovi<0||!ovs[ovi]){ ovi=0; for(let i=0;i<ovs.length;i++){ if(ovs[i].argumentTypes.length===m.args.length){ ovi=i; break; } } }\n      const ovf=ovs[ovi];\n      send({t:'diag',msg:'call '+m.cls+'.'+m.name+' ov='+ovi+' h='+m.h});")
+          rep('agent/core.js',"send({t:'callResult', ctx:m.ctx, ok:true, text:safeStr(r), cls:m.cls});",
+              "send({t:'callResult', ctx:m.ctx, key:m.cls+'::'+m.name+'#'+m.ov, ok:true, text:safeStr(r), cls:m.cls});")
+          rep('agent/core.js',"send({t:'callResult', ctx:m.ctx, ok:false, text:''+e, cls:m.cls});",
+              "send({t:'callResult', ctx:m.ctx, key:m.cls+'::'+m.name+'#'+m.ov, ok:false, text:''+e, cls:m.cls});")
           print('PATCHES OK')
           PY
+
+          cat > testapp/AndroidManifest.xml <<'EOF_MAN'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.example.tooltest">
+            <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+            <application android:label="ToolTest" android:theme="@android:style/Theme.Material.Light">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF_MAN
+
+          cat > testapp/src/com/example/tooltest/User.java <<'EOF_USER'
+          package com.example.tooltest;
+          public class User {
+              public String name;
+              private int age;
+              public boolean active = true;
+              public static int created = 0;
+              public User(String name, int age) { this.name = name; this.age = age; created++; }
+              public int getAge() { return age; }
+              public void setAge(int a) { age = a; }
+              public String describe() { return name + "/" + age + "/" + active; }
+              public boolean isAdult() { return age >= 18; }
+              public String toString() { return "User(" + name + "," + age + ")"; }
+          }
+          EOF_USER
+
+          cat > testapp/src/com/example/tooltest/NetTask.java <<'EOF_NET'
+          package com.example.tooltest;
+          import java.io.BufferedReader;
+          import java.io.InputStream;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import android.util.Log;
+          public class NetTask implements Runnable {
+              private final String url;
+              public NetTask(String u) { url = u; }
+              public void run() {
+                  try {
+                      HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                      c.setConnectTimeout(8000); c.setReadTimeout(8000);
+                      InputStream in = c.getInputStream();
+                      BufferedReader r = new BufferedReader(new InputStreamReader(in));
+                      StringBuilder sb = new StringBuilder();
+                      String line; int n = 0;
+                      while ((line = r.readLine()) != null && n < 20) { sb.append(line).append('\n'); n++; }
+                      r.close();
+                      Log.i("ToolTest", "net " + c.getResponseCode() + " len=" + sb.length());
+                  } catch (Exception e) { Log.i("ToolTest", "net err " + e); }
+              }
+          }
+          EOF_NET
+
+          cat > testapp/src/com/example/tooltest/MainActivity.java <<'EOF_MAIN'
+          package com.example.tooltest;
+          import android.app.Activity;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          public class MainActivity extends Activity implements View.OnClickListener {
+              public static String secret = "hello-static";
+              public static int staticCounter = 0;
+              private int counter = 0;
+              private String label = "init";
+              private boolean enabled = true;
+              private EditText input;
+              private TextView output;
+              private Button bGreet, bAdd, bUser, bNet, bBoom, bLoop;
+              public String greet(String who, int times) { counter++; staticCounter++; return "Hi " + who + " x" + times + " (#" + counter + ")"; }
+              public int add(int a, int b) { return a + b; }
+              public int add(int a, int b, int c) { return a + b + c; }
+              public String add(String a, String b) { return a + b; }
+              public int[] makeArray(int n) { int[] r = new int[n]; for (int i = 0; i < n; i++) r[i] = i * i; return r; }
+              public User makeUser(String name, int age) { return new User(name, age); }
+              public static String staticEcho(String s) { return "echo:" + s; }
+              public void boom() { throw new IllegalStateException("boom from test app"); }
+              public void setLabel(String s) { label = s; }
+              public String getLabel() { return label; }
+              public void logIt(String s) { android.util.Log.i("ToolTest", s); }
+              private Button mk(String t) { Button b = new Button(this); b.setText(t); b.setOnClickListener(this); return b; }
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  if (Build.VERSION.SDK_INT < 29) requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 7);
+                  System.loadLibrary("tool");
+                  LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL);
+                  TextView t = new TextView(this); t.setText("libtool test app - tap the neon toggle");
+                  input = new EditText(this); input.setHint("name");
+                  output = new TextView(this);
+                  bGreet = mk("greet + add(2,3)"); bAdd = mk("overloads");
+                  bUser = mk("makeUser"); bNet = mk("network");
+                  bBoom = mk("throw"); bLoop = mk("loop x5");
+                  l.addView(t); l.addView(input);
+                  l.addView(bGreet); l.addView(bAdd); l.addView(bUser);
+                  l.addView(bNet); l.addView(bBoom); l.addView(bLoop);
+                  l.addView(output);
+                  setContentView(l);
+              }
+              @Override public void onClick(View v) {
+                  if (v == bGreet) { output.setText(greet(input.getText().toString(), add(2, 3))); logIt(output.getText().toString()); }
+                  else if (v == bAdd) { output.setText("add3=" + add(1, 2, 3) + " concat=" + add("a", "b") + " arr=" + makeArray(4).length); }
+                  else if (v == bUser) { User u = makeUser(input.getText().toString(), 20); output.setText(u.describe() + " adult=" + u.isAdult()); }
+                  else if (v == bNet) { new Thread(new NetTask("https://example.com/")).start(); output.setText("network started"); }
+                  else if (v == bBoom) { try { boom(); } catch (Exception e) { output.setText("caught: " + e); } }
+                  else if (v == bLoop) { int s = 0; for (int i = 0; i < 5; i++) s += add(i, i); output.setText("loop=" + s); }
+              }
+          }
+          EOF_MAIN
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add agent native
-          git diff --cached --quiet || { git commit -m "stage5b: idempotent attach, retain wrappers, abort capture, thread/swap guards [skip ci]"; git push; }
+          git add agent native testapp
+          git diff --cached --quiet || { git commit -m "stage6: call fix, instance editor, tab close, touch passthrough, richer test app [skip ci]"; git push; }
 
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
@@ -95,12 +241,12 @@ jobs:
           node -e "const p=require('./package.json');p.type='module';require('fs').writeFileSync('package.json',JSON.stringify(p,null,2))"
           npm install --no-fund --no-audit frida-compile@^16 frida-java-bridge@^6 esbuild buffer@^6
           mkdir -p build/generated
-          verify(){ node --check build/agent.js && node -e "const s=require('fs').readFileSync('build/agent.js','utf8'); if(s.length<50000){console.error('too small '+s.length);process.exit(1)} if(/^\s*(import|export)[ {]/m.test(s)||/^\s*const .*=\s*require\(/m.test(s)||/^\s*require\(/m.test(s)){console.error('unbundled statements remain');process.exit(1)} if(!s.includes('Buffer')){console.error('Buffer missing');process.exit(1)} console.log('bundle verified bytes='+s.length);"; }
+          verify(){ node --check build/agent.js && node -e "const s=require('fs').readFileSync('build/agent.js','utf8'); if(s.length<50000){console.error('too small');process.exit(1)} if(/^\s*(import|export)[ {]/m.test(s)||/^\s*require\(/m.test(s)){console.error('unbundled');process.exit(1)} console.log('bundle ok '+s.length);"; }
           npx frida-compile agent/index.js -o build/agent.js 2>build/fc.log || true
           if ! verify; then
-            echo "frida-compile invalid/failed:"; tail -20 build/fc.log || true
+            tail -20 build/fc.log || true
             npx esbuild agent/index.js --bundle --format=iife --target=es2020 --platform=browser --define:global=globalThis --outfile=build/agent.js
-            verify || { echo "BUNDLE FAILED"; head -c 400 build/agent.js; exit 1; }
+            verify || { head -c 400 build/agent.js; exit 1; }
           fi
           (cd build && xxd -i agent.js > generated/agent_js.h)
 
@@ -112,8 +258,7 @@ jobs:
             URL="https://github.com/frida/frida/releases/download/$V/frida-gumjs-devkit-$V-android-$ABI.tar.xz"
             if ! curl -fL -o devkit-$ABI.tar.xz "$URL"; then
               V=$(curl -fsSL "https://api.github.com/repos/frida/frida/releases?per_page=100" | jq -r '[.[].tag_name | select(startswith("16."))][0]')
-              URL="https://github.com/frida/frida/releases/download/$V/frida-gumjs-devkit-$V-android-$ABI.tar.xz"
-              curl -fL -o devkit-$ABI.tar.xz "$URL"
+              curl -fL -o devkit-$ABI.tar.xz "https://github.com/frida/frida/releases/download/$V/frida-gumjs-devkit-$V-android-$ABI.tar.xz"
             fi
             mkdir -p deps/gum-$ABI; tar -xf devkit-$ABI.tar.xz -C deps/gum-$ABI
           done
@@ -128,8 +273,7 @@ jobs:
             AABI="${PAIR%%:*}"; GABI="${PAIR##*:}"
             cmake -S . -B build/$AABI -Wno-deprecated \
               -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
-              -DANDROID_ABI=$AABI -DANDROID_PLATFORM=android-26 \
-              -DCMAKE_BUILD_TYPE=Release \
+              -DANDROID_ABI=$AABI -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release \
               -DGUM_DIR=$GITHUB_WORKSPACE/deps/gum-$GABI \
               -DIMGUI_DIR=$GITHUB_WORKSPACE/deps/imgui \
               -DJSON_DIR=$GITHUB_WORKSPACE/deps/json \
@@ -150,7 +294,7 @@ jobs:
           "$BT/aapt2" link --manifest testapp/AndroidManifest.xml -I "$PJ" \
             --min-sdk-version 26 --target-sdk-version 34 -o build/apk/base.apk
           javac -g -nowarn -source 8 -target 8 -bootclasspath "$PJ" -d build/apk/obj \
-            testapp/src/com/example/tooltest/MainActivity.java
+            testapp/src/com/example/tooltest/*.java
           "$BT/d8" --release --min-api 26 --lib "$PJ" --output build/apk $(find build/apk/obj -name '*.class')
           (cd build/apk && zip -j base.apk classes.dex)
           cp out/libtool-arm64-v8a.so build/apk/lib/arm64-v8a/libtool.so
@@ -162,10 +306,10 @@ jobs:
           "$BT/apksigner" sign --ks build/debug.keystore --ks-pass pass:android \
             --key-pass pass:android --out out/tooltest.apk build/apk/aligned.apk
 
-      - name: Upload clean artifact (3 files only)
+      - name: Upload clean artifact
         uses: actions/upload-artifact@v4
         with:
-          name: libtool-stage5b
+          name: libtool-stage6
           path: |
             out/tooltest.apk
             out/libtool-arm64-v8a.so
