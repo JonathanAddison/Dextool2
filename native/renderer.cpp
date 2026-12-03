@@ -80,7 +80,7 @@ static void renderMain(){
     glViewport(0,0,g_w.load(),g_h.load());
     glClearColor(0,0,0,0); glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    eglSwapBuffers(dpy,surf);
+    if(!eglSwapBuffers(dpy,surf)){ static int se=0; if((se++%120)==0) diag::log("eglSwapBuffers failed err=0x%x",eglGetError()); }
   }
   ImGui_ImplOpenGL3_Shutdown();
   eglMakeCurrent(dpy,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
@@ -92,6 +92,7 @@ void tool_surface(void* win,int w,int h,float density){
   diag::log("tool_surface %dx%d d=%.2f",w,h,density);
   if(g_run.load()) return;
   g_win.store((ANativeWindow*)win); g_w.store(w); g_h.store(h); g_density.store(density);
+  if(g_thr.joinable()) g_thr.join();
   g_run.store(true); g_thr=std::thread(renderMain);
 }
 extern "C" __attribute__((visibility("default")))

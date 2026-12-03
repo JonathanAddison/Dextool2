@@ -9,6 +9,12 @@ const origLog = console.log.bind(console);
   console[k]=(...a)=>{ const s=a.map(String).join(' '); diag('console.'+k+': '+s);
     try{ send({t:'log',ch:'script',text:s}); }catch(e){} origLog(...a); };
 });
+try{
+  const sm=Module.findExportByName('libc.so','android_set_abort_message');
+  if(sm) Interceptor.attach(sm,{onEnter(a){ try{ send({t:'diag',msg:'ABORT_MSG '+a[0].readCString()}); }catch(e){} }});
+  const ab=Module.findExportByName('libc.so','abort');
+  if(ab) Interceptor.attach(ab,{onEnter(){ try{ send({t:'diag',msg:'ABORT called'}); }catch(e){} }});
+}catch(e){}
 diag('agent top-level');
 let tries=0;
 function attempt(){

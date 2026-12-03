@@ -73,11 +73,12 @@ function currentActivity(){
 }
 function attach(activity){
   try{ Java.performNow(()=>{
+    const decor=activity.getWindow().getDecorView();
+    if(currentDecor && overlayView && currentDecor.equals(decor)){ diag('already attached'); return; }
     diag('attach');
     detach();
     const N=natives();
-    const decor=activity.getWindow().getDecorView();
-    currentDecor=decor;
+    currentDecor=Java.retain(decor);
     activity.getWindow().setSoftInputMode(
       Java.use('android.view.WindowManager$LayoutParams').SOFT_INPUT_ADJUST_RESIZE.value);
     const SV=Java.use('android.view.SurfaceView');
@@ -110,7 +111,7 @@ function attach(activity){
     });
     v.setOnTouchListener(T.$new());
     const ET=Java.use('android.widget.EditText');
-    proxy=ET.$new(activity);
+    proxy=Java.retain(ET.$new(activity));
     proxy.setTextSize(1); proxy.setAlpha(0.0);
     proxy.setFocusable(true); proxy.setFocusableInTouchMode(true);
     const IT=Java.use('android.text.InputType');
@@ -137,7 +138,7 @@ function attach(activity){
     const vg=Java.cast(decor,Java.use('android.view.ViewGroup'));
     vg.addView(proxy,LP.$new(1,1));
     vg.addView(v,LP.$new(-1,-1));
-    overlayView=v;
+    overlayView=Java.retain(v);
     try{
       v.setVisibility(Java.use('android.view.View').VISIBLE.value);
       v.bringToFront(); v.requestLayout(); v.invalidate();
@@ -159,9 +160,9 @@ function start(app){
       methods:{
         onActivityCreated(a,b){}, onActivityStarted(a){},
         onActivityResumed(a){ const r=Java.retain(a); runOnMain(()=>attach(r)); },
-        onActivityPaused(a){ detach(); },
+        onActivityPaused(a){},
         onActivityStopped(a){}, onActivitySaveInstanceState(a,b){},
-        onActivityDestroyed(a){ detach(); }
+        onActivityDestroyed(a){}
       }
     });
     app.registerActivityLifecycleCallbacks(LC.$new());
@@ -171,7 +172,7 @@ function start(app){
     else diag('no current activity yet');
     let n=0;
     function retry(){
-      if(n++>=6) return;
+      if(n++>=6 || (currentDecor&&overlayView)) return;
       Java.performNow(()=>{
         const x=currentActivity();
         if(x){ diag('retry found activity'); runOnMain(()=>attach(x)); }
