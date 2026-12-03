@@ -58,7 +58,7 @@ function currentActivity(){
     const at=AT.currentActivityThread();
     const f=at.getClass().getDeclaredField('mActivities');
     f.setAccessible(true);
-    const map=f.get(at);
+    const map=Java.cast(f.get(at), Java.use('java.util.Map'));
     const it=map.values().iterator();
     const Activity=Java.use('android.app.Activity');
     while(it.hasNext()){
@@ -121,7 +121,7 @@ function attach(activity){
       methods:{
         beforeTextChanged(s,a,b,c){}, onTextChanged(s,a,b,c){},
         afterTextChanged(ed){ try{
-          const s=jstrToJs(ed.toString());
+          const s=jstrToJs(Java.use('java.lang.String').valueOf(ed));
           if(s.length>lastText.length&&s.startsWith(lastText)){
             const add=s.substring(lastText.length);
             for(const ch of add){ if(ch==='\n') N.special(2); else sendText(ch); }

@@ -17,6 +17,9 @@ static std::mutex g_evMtx; static std::vector<TouchEv> g_ev;
 static std::string g_text; static std::vector<int> g_special;
 static std::thread g_thr;
 static ImGuiContext* g_igui=nullptr;
+std::atomic<bool> g_menuOpen{false};
+std::atomic<float> g_tx0{0},g_ty0{0},g_tx1{0},g_ty1{0};
+std::atomic<unsigned long long> g_frames{0};
 
 static void renderMain(){
   diag::log("renderMain start");
@@ -50,6 +53,7 @@ static void renderMain(){
   auto last=std::chrono::steady_clock::now();
   diag::log("render loop start");
   while(g_run.load()){
+    g_frames.fetch_add(1);
     { std::lock_guard<std::mutex> lk(g_evMtx);
       for(auto& e:g_ev){
                 io.AddMousePosEvent(e.x,e.y);
@@ -112,8 +116,10 @@ void tool_surface_destroy(){
 extern "C" __attribute__((visibility("default")))
 int tool_touch(int a,float x,float y){
   if(!g_run.load()) return 0;
-  if(a==0||a==1||a==2||a==3){ std::lock_guard<std::mutex> lk(g_evMtx); g_ev.push_back({a,x,y}); }
-  return (g_capture.load()?1:0)|(g_wantText.load()?2:0);
+  bool overToggle=(x>=g_tx0.load()&&x<=g_tx1.load()&&y>=g_ty0.load()&&y<=g_ty1.load());
+  bool consume=g_menuOpen.load()||overToggle;
+  if(consume&&(a==0||a==1||a==2||a==3)){ std::lock_guard<std::mutex> lk(g_evMtx); g_ev.push_back({a,x,y}); }
+  return (consume?1:0)|((consume&&g_wantText.load())?2:0);
 }
 extern "C" __attribute__((visibility("default")))
 void tool_text(const char* s){ std::lock_guard<std::mutex> lk(g_evMtx); g_text+=s; }

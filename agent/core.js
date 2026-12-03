@@ -7,6 +7,13 @@ let appCtx = null;
 
 function retain(o){ const h=nextH++; handles.set(h, Java.retain(o)); return h; }
 function safeStr(o){ try { return ''+o; } catch(e){ return '<obj>'; } }
+function fastStr(v){
+  if(v===null||v===undefined) return ''+v;
+  const t=typeof v;
+  if(t==='number'||t==='boolean'||t==='string') return ''+v;
+  if(v.$className) return '<'+v.$className+'>';
+  return '<obj>';
+}
 function key(c,n,ov){ return c+'::'+n+'#'+ov; }
 function isPrim(t){ return ['int','long','short','byte','float','double','boolean','char'].indexOf(t)>=0; }
 function coerce(t,v){
@@ -50,9 +57,10 @@ function logCall(st,args,ret,phase){
   try{
     const ch = st.track ? 'track' : 'record';
     const id = st.track ? st.trackId : key(st.cls,st.name,st.ov);
-    const a = args.map(safeStr).join(', ');
+    const fmt=(ch==='record')?fastStr:safeStr;
+    const a = args.map(fmt).join(', ');
     const text = phase==='exit'
-      ? st.cls+'.'+st.name+'('+a+') -> '+safeStr(ret)
+      ? st.cls+'.'+st.name+'('+a+') -> '+fmt(ret)
       : st.cls+'.'+st.name+'('+a+')';
     const stk = (ch==='track') ? stack() : [];
     send({t:'log', ch:ch, id:id, cls:st.cls, name:st.name, text:text, stack:stk});

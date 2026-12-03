@@ -68,6 +68,9 @@ struct AppState {
   int monitorDetail=-1;
 };
 inline AppState G;
+extern std::atomic<bool> g_menuOpen;
+extern std::atomic<float> g_tx0,g_ty0,g_tx1,g_ty1;
+extern std::atomic<unsigned long long> g_frames;
 
 namespace ui { void draw(); void openClass(const std::string& cls, long long h=0);
                void toast(const std::string& s); void route(const json& j); }

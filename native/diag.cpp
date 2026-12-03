@@ -16,6 +16,9 @@
 #include <thread>
 #include <mutex>
 #include <vector>
+#include <atomic>
+#include <ucontext.h>
+extern std::atomic<unsigned long long> g_frames;
 #define TAG "libtool"
 static JavaVM* g_vm=nullptr;
 static char g_dir[512]={0}, g_pkg[256]={0};
@@ -55,7 +58,7 @@ struct BtState{ void** cur; void** end; };
 static _Unwind_Reason_Code btCb(_Unwind_Context* c,void* p){
   BtState* s=(BtState*)p; void* pc=(void*)_Unwind_GetIP(c);
   if(s->cur<s->end)*s->cur++=pc; return _URC_NO_REASON; }
-static void crashHandler(int sig,siginfo_t* si,void*){
+static void crashHandler(int sig,siginfo_t* si,void* ucptr){
   char path[700]; snprintf(path,sizeof path,"%s/pending/crash_%ld_%d.txt",g_dir,(long)time(nullptr),sig);
   int fd=open(path,O_CREAT|O_WRONLY|O_TRUNC,0660);
   if(fd>=0){
@@ -63,6 +66,18 @@ static void crashHandler(int sig,siginfo_t* si,void*){
     n=snprintf(b,sizeof b,"signal %d addr %p pid %d tid %d pkg %s\n",sig,si->si_addr,getpid(),gettid(),g_pkg); write(fd,b,n);
     char fp[92]; __system_property_get("ro.build.fingerprint",fp);
     n=snprintf(b,sizeof b,"build %s\n",fp); write(fd,b,n);
+    n=snprintf(b,sizeof b,"si_code %d\n",si->si_code); write(fd,b,n);
+    ucontext_t* uc=(ucontext_t*)ucptr;
+    if(uc){
+#if defined(__aarch64__)
+      for(int i=0;i<31;i++){ n=snprintf(b,sizeof b,"x%d=%016llx\n",i,(unsigned long long)uc->uc_mcontext.regs[i]); write(fd,b,n); }
+      n=snprintf(b,sizeof b,"sp=%016llx pc=%016llx pstate=%016llx\n",(unsigned long long)uc->uc_mcontext.sp,(unsigned long long)uc->uc_mcontext.pc,(unsigned long long)uc->uc_mcontext.pstate); write(fd,b,n);
+#elif defined(__arm__)
+      n=snprintf(b,sizeof b,"pc=%08lx lr=%08lx sp=%08lx cpsr=%08lx\n",(unsigned long)uc->uc_mcontext.arm_pc,(unsigned long)uc->uc_mcontext.arm_lr,(unsigned long)uc->uc_mcontext.arm_sp,(unsigned long)uc->uc_mcontext.arm_cpsr); write(fd,b,n);
+#endif
+    }
+    int st=open("/proc/self/status",O_RDONLY);
+    if(st>=0){ char sb[2048]; ssize_t r; while((r=read(st,sb,sizeof sb))>0) write(fd,sb,r); close(st); }
     int count=g_ringN<64?g_ringN:64, start=g_ringN-count;
     for(int i=0;i<count;i++){ const char* l=g_ring[(start+i)%64]; write(fd,l,strlen(l)); }
     void* bt[64]; BtState s{bt,bt+64}; _Unwind_Backtrace(btCb,&s);
@@ -202,5 +217,6 @@ void init(JavaVM* vm){
   g_vm=vm; detect(); installCrash();
   log("diag init dir=%s pkg=%s",g_dir,g_pkg);
   std::thread([]{ for(int i=0;i<8 && !g_pubDone;i++){ usleep(i==0?1500000:5000000); publishAll(); } }).detach();
+  std::thread([]{ unsigned long long last=0; int stuck=0; while(true){ usleep(2000000); unsigned long long f=g_frames.load(); if(f==last){ if(++stuck==3) log("WATCHDOG render stall frames=%llu",f); } else stuck=0; last=f; } }).detach();
 }
 }

@@ -493,6 +493,7 @@ void draw(){
   flushOpen();
   ImGuiIO& io=ImGui::GetIO();
   io.FontGlobalScale=G.cfg.fontScale;
+            g_menuOpen.store(G.menuOpen);
   static ImVec2 tpos(12,160);
   ImGui::SetNextWindowPos(tpos,ImGuiCond_Always);
   ImGui::SetNextWindowBgAlpha(0.0f);
@@ -511,6 +512,8 @@ void draw(){
   if(pressed&&ImGui::IsMouseReleased(0)){ pressed=false; if(!dragMode) G.menuOpen=!G.menuOpen; dragMode=false; }
   ImDrawList* dl=ImGui::GetWindowDrawList();
   ImVec2 p=ImGui::GetItemRectMin();
+  ImVec2 pmx=ImGui::GetItemRectMax();
+  g_tx0.store(p.x); g_ty0.store(p.y); g_tx1.store(pmx.x); g_ty1.store(pmx.y);
   ImVec2 c(p.x+sz.x*0.5f,p.y+sz.y*0.5f);
   float t=(float)ImGui::GetTime();
   float pulse=0.5f+0.5f*sinf(t*2.5f);
