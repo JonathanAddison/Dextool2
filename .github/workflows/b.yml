@@ -1,0 +1,1249 @@
+name: Ultimate Video Downloader (Max Compression AV1)
+
+# ======================================================================
+# نحوه‌ی کار:
+#   ۱) اجرا با format_id خالی  → فقط لیست کیفیت‌ها در Summary چاپ می‌شود.
+#   ۲) اجرا با format_id پر    → دانلود → (اختیاری) فشرده‌سازی → بسته‌بندی → آپلود.
+#
+# Secretهای اختیاری مخزن (Settings → Secrets and variables → Actions):
+#   YTDLP_COOKIES : محتوای cookies.txt با فرمت Netscape (با ورودی use_cookies)
+#   YTDLP_PROXY   : آدرس پروکسی، مثلاً http://user:pass@host:port
+#
+# وابستگی: ورک‌فلوی «Setup Build Cache» باید کش‌های FFmpeg و yt-dlp را ساخته باشد
+# (کلیدها و مسیرها عمداً دقیقاً مثل نسخه‌ی قبلی هستند تا همان کش‌ها پیدا شوند).
+# اگر کش پیدا نشد و ALLOW_FALLBACK_INSTALL='true' باشد، ابزارها از apt/pip نصب می‌شوند.
+# ======================================================================
+
+run-name: "${{ inputs.format_id == '' && '📋 لیست کیفیت‌ها' || '📥 دانلود و پردازش' }} · ${{ inputs.video_url }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      # ============================================================
+      # ۱) ورودی‌های پایه
+      # ============================================================
+      video_url:
+        description: '🔗 لینک ویدیو — آدرس کامل صفحه‌ی ویدیو (مثلاً https://example.com/video?id=123)'
+        required: true
+        type: string
+
+      format_id:
+        description: '🎯 شناسه‌ی کیفیت — خالی بذار تا لیست کیفیت‌ها بیاد. بعد شناسه (مثل hls-2920)، یا best، یا عبارت yt-dlp (مثل bv*[height<=1080]+ba) وارد کن.'
+        required: false
+        type: string
+        default: ''
+
+      compress:
+        description: '🗜️ فشرده‌سازی — آیا بعد از دانلود فشرده بشه؟'
+        required: true
+        type: boolean
+        default: true
+
+      # ============================================================
+      # ۲) تنظیمات فشرده‌سازی ویدیو
+      # ============================================================
+      video_codec:
+        description: '🎬 کدک — libx264 (سازگارترین)، libx265 (حدود ۲۵٪ کمتر)، libsvtav1 (کمترین حجم، فقط پلیرهای مدرن)'
+        required: true
+        type: choice
+        default: 'libx264'
+        options:
+          - libx264
+          - libx265
+          - libsvtav1
+
+      crf:
+        description: '🎚️ کیفیت (CRF) — خالی = پیش‌فرض هر کدک (x264: 23، x265: 28، AV1: 30). کمتر = بهتر و حجیم‌تر. بازه: x264/x265 تا 51، AV1 تا 63'
+        required: false
+        type: string
+        default: ''
+
+      preset:
+        description: '⚡ پریست x264/x265 — ultrafast سریع‌ترین، veryslow کندترین ولی بهترین فشرده‌سازی'
+        required: false
+        type: choice
+        default: 'medium'
+        options:
+          - ultrafast
+          - superfast
+          - veryfast
+          - faster
+          - fast
+          - medium
+          - slow
+          - slower
+          - veryslow
+
+      svtav1_preset:
+        description: '⚡ پریست AV1 — 0 کندترین و کم‌حجم‌ترین، 13 سریع‌ترین. پریست 0 تا 2 روی ویدیوهای بلند معمولاً از سقف ۶ ساعت می‌گذره'
+        required: false
+        type: choice
+        default: '8'
+        options:
+          - '0'
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+          - '7'
+          - '8'
+          - '9'
+          - '10'
+          - '11'
+          - '12'
+          - '13'
+
+      max_compression:
+        description: '🔥 حداکثر فشرده‌سازی — AV1: پریست 0 و CRF 45 | x264/x265: پریست veryslow (CRF دست نمی‌خوره)'
+        required: true
+        type: boolean
+        default: false
+
+      aggressive_compression:
+        description: '💥 حالت تهاجمی — CRF بعلاوه ۶، پریست کندتر (در AV1 حداکثر 6)، صدا حداکثر 96k. با max_compression قابل ترکیبه'
+        required: true
+        type: boolean
+        default: false
+
+      max_height:
+        description: '📐 سقف ارتفاع تصویر — برای کم‌کردن حجم. هیچ‌وقت بزرگ‌تر از ویدیوی اصلی نمی‌شه'
+        required: false
+        type: choice
+        default: 'original'
+        options:
+          - original
+          - '2160'
+          - '1440'
+          - '1080'
+          - '720'
+          - '480'
+          - '360'
+
+      # ============================================================
+      # ۳) تنظیمات صدا
+      # ============================================================
+      audio_codec:
+        description: '🔊 کدک صدا — aac (سازگارترین)، libopus (حجم کمتر، خروجی MKV)'
+        required: true
+        type: choice
+        default: 'aac'
+        options:
+          - aac
+          - libopus
+
+      audio_bitrate:
+        description: '🎵 بیتریت صدا — مثل 128k یا 96k یا 64k (بازه‌ی 32k تا 512k)'
+        required: false
+        type: string
+        default: '128k'
+
+      # ============================================================
+      # ۴) دانلود
+      # ============================================================
+      subs_langs:
+        description: '💬 زیرنویس — کد زبان‌ها با کاما (مثلاً en,fa) یا all. خالی = بدون زیرنویس. به‌صورت فایل srt جدا ضمیمه می‌شه'
+        required: false
+        type: string
+        default: ''
+
+      downloader:
+        description: '🚚 دانلودر — native (سازگار با impersonation) یا aria2c (سریع‌تر برای لینک‌های مستقیم؛ اگر شکست بخوره خودکار native می‌شه)'
+        required: false
+        type: choice
+        default: 'native'
+        options:
+          - native
+          - aria2c
+
+      use_cookies:
+        description: '🍪 استفاده از کوکی — نیاز به secret با نام YTDLP_COOKIES دارد (فایل cookies.txt با فرمت Netscape)'
+        required: true
+        type: boolean
+        default: false
+
+      extra_ytdlp_args:
+        description: '🧩 آرگومان‌های اضافه‌ی yt-dlp — مثلاً: --referer https://site.com/ یا برای یوتیوب: --remote-components ejs:github'
+        required: false
+        type: string
+        default: ''
+
+      # ============================================================
+      # ۵) بسته‌بندی و خروجی
+      # ============================================================
+      keep_original:
+        description: '📎 نسخه‌ی اصلی هم ضمیمه بشه؟ — کنار فایل فشرده، فایل دانلودشده‌ی اصلی هم در خروجی باشه'
+        required: true
+        type: boolean
+        default: false
+
+      package_as_7z:
+        description: '📦 بسته‌بندی با 7z — روی ویدیو اثر کمی داره. فقط اگه چند فایل داری (مثلاً با زیرنویس) مفیده'
+        required: true
+        type: boolean
+        default: false
+
+      retention_days:
+        description: '🗓️ مدت نگهداری خروجی (روز) — از سقف مجاز مخزن بیشتر نمی‌شه'
+        required: false
+        type: choice
+        default: '7'
+        options:
+          - '1'
+          - '3'
+          - '7'
+          - '14'
+          - '30'
+          - '90'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # اگر کش آماده نبود، ابزارها از apt/pip نصب بشن؟ ('false' = فقط خطا بده)
+  ALLOW_FALLBACK_INSTALL: 'true'
+  # سقف زمان job در runnerهای GitHub (دقیقه) و زمان رزرو برای بسته‌بندی و آپلود
+  JOB_LIMIT_MIN: '360'
+  RESERVE_MIN: '30'
+
+jobs:
+  process:
+    name: ${{ inputs.format_id == '' && '📋 List formats' || '📥 Download & process' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      IN_URL: ${{ inputs.video_url }}
+      IN_FORMAT: ${{ inputs.format_id }}
+      IN_COMPRESS: ${{ inputs.compress }}
+      IN_VCODEC: ${{ inputs.video_codec }}
+      IN_CRF: ${{ inputs.crf }}
+      IN_PRESET: ${{ inputs.preset }}
+      IN_SVT_PRESET: ${{ inputs.svtav1_preset }}
+      IN_MAX_COMP: ${{ inputs.max_compression }}
+      IN_AGGRESSIVE: ${{ inputs.aggressive_compression }}
+      IN_MAX_HEIGHT: ${{ inputs.max_height }}
+      IN_ACODEC: ${{ inputs.audio_codec }}
+      IN_ABITRATE: ${{ inputs.audio_bitrate }}
+      IN_SUBS: ${{ inputs.subs_langs }}
+      IN_DOWNLOADER: ${{ inputs.downloader }}
+      IN_USE_COOKIES: ${{ inputs.use_cookies }}
+      IN_EXTRA_ARGS: ${{ inputs.extra_ytdlp_args }}
+      IN_KEEP_ORIGINAL: ${{ inputs.keep_original }}
+      IN_PACK_7Z: ${{ inputs.package_as_7z }}
+
+    steps:
+      # ============================================================
+      # برنامه‌ریزی و اعتبارسنجی ورودی‌ها (قبل از هر کار سنگین)
+      # ============================================================
+      - name: 🧭 Plan & validate inputs
+        id: plan
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+          # ---------- لینک ----------
+          re_url='^https?://[^[:space:][:cntrl:]]+$'
+          [[ "$IN_URL" =~ $re_url ]] || fail "video_url باید با http:// یا https:// شروع شود و فاصله یا کاراکتر کنترلی نداشته باشد."
+
+          # ---------- آرگومان‌های اضافه و زیرنویس ----------
+          case "$IN_EXTRA_ARGS" in
+            *$'\n'*|*$'\r'*) fail "extra_ytdlp_args نباید خط جدید داشته باشد." ;;
+          esac
+
+          SUBS="${IN_SUBS//[[:space:]]/}"
+          if [ -n "$SUBS" ]; then
+            re_subs='^[A-Za-z0-9,._*-]+$'
+            [[ "$SUBS" =~ $re_subs ]] || fail "subs_langs نامعتبر است (فقط حروف، عدد و , . _ * - مجازند)."
+          fi
+
+          # ---------- حالت اجرا ----------
+          FORMAT_ID="${IN_FORMAT//[[:space:]]/}"
+          if [ -z "$FORMAT_ID" ]; then
+            MODE=list
+          else
+            MODE=download
+            re_fmt='^[][A-Za-z0-9._,+/*()<>=!&|:~^-]+$'
+            [[ "$FORMAT_ID" =~ $re_fmt ]] || fail "format_id شامل کاراکتر غیرمجاز است."
+          fi
+
+          {
+            echo "mode=$MODE"
+            echo "format_id=$FORMAT_ID"
+          } >> "$GITHUB_OUTPUT"
+          echo "CFG_SUBS=$SUBS" >> "$GITHUB_ENV"
+
+          # ---------- تنظیمات فشرده‌سازی ----------
+          if [ "$MODE" = download ] && [ "$IN_COMPRESS" = true ]; then
+            VCODEC="$IN_VCODEC"
+            case "$VCODEC" in
+              libx264)   DEF_CRF=23; MAX_CRF=51 ;;
+              libx265)   DEF_CRF=28; MAX_CRF=51 ;;
+              libsvtav1) DEF_CRF=30; MAX_CRF=63 ;;
+              *) fail "video_codec نامعتبر: $VCODEC" ;;
+            esac
+
+            re_crf='^[0-9]{1,3}$'
+            CRF_RAW="${IN_CRF//[[:space:]]/}"
+            if [ -z "$CRF_RAW" ]; then
+              CRF=$DEF_CRF
+            else
+              [[ "$CRF_RAW" =~ $re_crf ]] || fail "crf باید یک عدد صحیح نامنفی باشد (یا خالی برای پیش‌فرض)."
+              CRF=$((10#$CRF_RAW))
+            fi
+
+            PRESET="$IN_PRESET"
+            case "$PRESET" in
+              ultrafast|superfast|veryfast|faster|fast|medium|slow|slower|veryslow) ;;
+              *) fail "preset نامعتبر: $PRESET" ;;
+            esac
+
+            re_svt='^([0-9]|1[0-3])$'
+            [[ "$IN_SVT_PRESET" =~ $re_svt ]] || fail "svtav1_preset باید بین 0 و 13 باشد."
+            SVT=$((10#$IN_SVT_PRESET))
+
+            # حداکثر فشرده‌سازی
+            if [ "$IN_MAX_COMP" = true ]; then
+              if [ "$VCODEC" = libsvtav1 ]; then
+                SVT=0; CRF=45
+                echo "🔥 حداکثر فشرده‌سازی AV1 — preset=0، CRF=45"
+              else
+                PRESET=veryslow
+                echo "🔥 حداکثر فشرده‌سازی — preset=veryslow (CRF تغییر نمی‌کند)"
+              fi
+            fi
+
+            # حالت تهاجمی
+            if [ "$IN_AGGRESSIVE" = true ]; then
+              CRF=$((CRF + 6))
+              case "$VCODEC" in
+                libx264|libx265) PRESET=veryslow ;;
+                libsvtav1) if [ "$SVT" -gt 6 ]; then SVT=6; fi ;;
+              esac
+              echo "💥 حالت تهاجمی: CRF +6، پریست کندتر، صدا حداکثر 96k"
+            fi
+
+            if [ "$CRF" -gt "$MAX_CRF" ]; then
+              echo "⚠️ CRF=$CRF بیشتر از حداکثر $MAX_CRF است → محدود شد."
+              CRF=$MAX_CRF
+            fi
+
+            # صدا
+            ACODEC="$IN_ACODEC"
+            case "$ACODEC" in
+              aac)     OUT_EXT=mp4 ;;
+              libopus) OUT_EXT=mkv ;;
+              *) fail "audio_codec نامعتبر: $ACODEC" ;;
+            esac
+
+            re_abr='^[0-9]{2,3}$'
+            ABR="${IN_ABITRATE//[[:space:]]/}"
+            ABR="${ABR,,}"
+            ABR="${ABR%k}"
+            [[ "$ABR" =~ $re_abr ]] || fail "audio_bitrate نامعتبر است (مثلاً 128k)."
+            ABR=$((10#$ABR))
+            if [ "$ABR" -lt 32 ] || [ "$ABR" -gt 512 ]; then fail "audio_bitrate باید بین 32k و 512k باشد."; fi
+            if [ "$IN_AGGRESSIVE" = true ] && [ "$ABR" -gt 96 ]; then ABR=96; fi
+
+            # تصویر
+            MAXH="$IN_MAX_HEIGHT"
+            case "$MAXH" in
+              original|2160|1440|1080|720|480|360) ;;
+              *) fail "max_height نامعتبر: $MAXH" ;;
+            esac
+
+            {
+              echo "CFG_VCODEC=$VCODEC"
+              echo "CFG_CRF=$CRF"
+              echo "CFG_PRESET=$PRESET"
+              echo "CFG_SVT_PRESET=$SVT"
+              echo "CFG_ACODEC=$ACODEC"
+              echo "CFG_ABITRATE_K=$ABR"
+              echo "CFG_MAX_HEIGHT=$MAXH"
+              echo "CFG_OUT_EXT=$OUT_EXT"
+            } >> "$GITHUB_ENV"
+
+            echo "🎛️ تنظیمات نهایی: codec=$VCODEC crf=$CRF preset=$PRESET svt-preset=$SVT audio=$ACODEC@${ABR}k max-height=$MAXH container=$OUT_EXT"
+          fi
+
+          if [ "$IN_COMPRESS" != true ] && [ "$IN_AGGRESSIVE" = true ]; then
+            echo "::notice::aggressive_compression=true ولی compress=false → نادیده گرفته می‌شود."
+          fi
+          echo "▶️ mode=$MODE"
+
+      # ============================================================
+      # توابع و اسکریپت‌های کمکی (در Stepهای بعدی source می‌شوند)
+      # ============================================================
+      - name: 🧰 Create helper scripts
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          # shellcheck shell=bash
+          fail() { echo "::error::$*"; exit 1; }
+          warn() { echo "::warning::$*"; }
+
+          hsize() { numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
+
+          fmt_dur() {
+            local s="${1%%.*}"
+            [[ "$s" =~ ^[0-9]+$ ]] || s=0
+            printf '%02d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
+          }
+
+          # آرگومان‌های مشترک yt-dlp → آرایه‌ی YT_COMMON
+          build_ytdlp_common() {
+            YT_COMMON=(--no-playlist --retries 10 --fragment-retries 10 --extractor-retries 5
+                       --retry-sleep 2 --socket-timeout 30 --windows-filenames
+                       --newline --progress-delta 10)
+            if [ "${YTDLP_JS_OK:-false}" = "true" ]; then YT_COMMON+=(--js-runtimes node); fi
+            if [ -n "${COOKIES_FILE:-}" ]; then YT_COMMON+=(--cookies "$COOKIES_FILE"); fi
+            if [ -n "${YTDLP_PROXY:-}" ]; then YT_COMMON+=(--proxy "$YTDLP_PROXY"); fi
+            if [ -n "${IN_EXTRA_ARGS//[[:space:]]/}" ]; then
+              local extra tok
+              extra="$(python3 -c 'import shlex,sys; print("\n".join(shlex.split(sys.argv[1])))' "$IN_EXTRA_ARGS")" \
+                || fail "extra_ytdlp_args قابل پارس نیست (کوتیشن نامتوازن؟)"
+              while IFS= read -r tok; do
+                if [ -n "$tok" ]; then YT_COMMON+=("$tok"); fi
+              done <<< "$extra"
+            fi
+          }
+
+          # لیست targetهای impersonation به ترتیب تلاش → آرایه‌ی TARGETS
+          impersonation_targets() {
+            if [ "${IMPERSONATE_OK:-false}" = "true" ]; then
+              TARGETS=(chrome safari none)
+            else
+              TARGETS=(none)
+            fi
+          }
+
+          # آرگومان impersonate برای یک target → آرایه‌ی IMP
+          imp_args() {
+            IMP=()
+            if [ "$1" != "none" ]; then IMP=(--impersonate "$1"); fi
+          }
+
+          # ffprobe → متغیرهای HAS_VIDEO V_INDEX V_CODEC V_W V_H V_PIX V_TRC V_RFR V_AFR A_COUNT A_CH DURATION BITRATE
+          load_probe() {
+            local out k v
+            out="$(python3 "$RUNNER_TEMP/probe.py" "$1")" || return 1
+            HAS_VIDEO=0 V_INDEX=0 V_CODEC="" V_W=0 V_H=0 V_PIX="" V_TRC="" V_RFR="" V_AFR=""
+            A_COUNT=0 A_CH=0 DURATION=0 BITRATE=0
+            while IFS='=' read -r k v; do
+              case "$k" in
+                HAS_VIDEO|V_INDEX|V_CODEC|V_W|V_H|V_PIX|V_TRC|V_RFR|V_AFR|A_COUNT|A_CH|DURATION|BITRATE)
+                  printf -v "$k" '%s' "$v" ;;
+              esac
+            done <<< "$out"
+          }
+          LIB
+
+          cat > "$RUNNER_TEMP/probe.py" <<'PROBE'
+          #!/usr/bin/env python3
+          """probe.py FILE -> KEY=VALUE lines (shell-safe tokens); exit 2 on failure."""
+          import json
+          import re
+          import subprocess
+          import sys
+
+
+          def safe(value):
+              s = "" if value is None else str(value)
+              return s if re.fullmatch(r"[A-Za-z0-9._/:+-]*", s) else ""
+
+
+          def num(value, cast=float):
+              try:
+                  return cast(value)
+              except (TypeError, ValueError):
+                  return 0
+
+
+          try:
+              raw = subprocess.run(
+                  ["ffprobe", "-v", "error", "-print_format", "json",
+                   "-show_format", "-show_streams", "-i", sys.argv[1]],
+                  capture_output=True, text=True, check=True,
+              ).stdout
+              data = json.loads(raw)
+          except Exception as exc:  # noqa: BLE001
+              print(f"probe failed: {exc}", file=sys.stderr)
+              sys.exit(2)
+
+          streams = data.get("streams") or []
+          fmt = data.get("format") or {}
+          video = next(
+              (s for s in streams
+               if s.get("codec_type") == "video"
+               and not (s.get("disposition") or {}).get("attached_pic")),
+              None,
+          )
+          audio = [s for s in streams if s.get("codec_type") == "audio"]
+          v = video or {}
+
+          print(f"HAS_VIDEO={1 if video else 0}")
+          print(f"V_INDEX={num(v.get('index'), int)}")
+          print(f"V_CODEC={safe(v.get('codec_name'))}")
+          print(f"V_W={num(v.get('width'), int)}")
+          print(f"V_H={num(v.get('height'), int)}")
+          print(f"V_PIX={safe(v.get('pix_fmt'))}")
+          print(f"V_TRC={safe(v.get('color_transfer'))}")
+          print(f"V_RFR={safe(v.get('r_frame_rate'))}")
+          print(f"V_AFR={safe(v.get('avg_frame_rate'))}")
+          print(f"A_COUNT={len(audio)}")
+          print(f"A_CH={num(audio[0].get('channels'), int) if audio else 0}")
+          print(f"DURATION={num(fmt.get('duration') or v.get('duration')):.3f}")
+          print(f"BITRATE={num(fmt.get('bit_rate'), int)}")
+          PROBE
+
+          cat > "$RUNNER_TEMP/formats_table.py" <<'TABLE'
+          #!/usr/bin/env python3
+          """formats_table.py INFO_JSON -> markdown report; exit 3 if there are no formats."""
+          import json
+          import sys
+
+
+          def esc(x):
+              s = "-" if x is None or x == "" else str(x)
+              return s.replace("|", "/").replace("\n", " ")
+
+
+          def codec(c):
+              return "-" if c in (None, "none") else str(c).split(".")[0]
+
+
+          def size(f):
+              exact, approx = f.get("filesize"), f.get("filesize_approx")
+              s = exact or approx
+              if not s:
+                  return "?"
+              mark = "" if exact else "~"
+              if s >= 1 << 30:
+                  return f"{mark}{s / (1 << 30):.2f} GiB"
+              return f"{mark}{s / (1 << 20):.1f} MiB"
+
+
+          def hms(sec):
+              try:
+                  sec = int(float(sec))
+              except (TypeError, ValueError):
+                  return "?"
+              return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              info = json.load(fh)
+
+          formats = info.get("formats") or []
+          if not formats:
+              print(f"no formats (type={info.get('_type', 'video')})", file=sys.stderr)
+              sys.exit(3)
+
+          formats = sorted(formats, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+
+          print(f"## 📋 {esc(info.get('title') or '(unknown)')}")
+          print()
+          print(f"**مدت:** {hms(info.get('duration'))} · **سایت:** {esc(info.get('extractor_key'))} · **تعداد فرمت:** {len(formats)}")
+          print()
+          print("| Format ID | Ext | Resolution | FPS | Type | VCodec | ACodec | TBR | Size | Proto | Note |")
+          print("|---|---|---|---|---|---|---|---|---|---|---|")
+          for f in formats:
+              vc, ac = f.get("vcodec"), f.get("acodec")
+              kind = "audio" if vc == "none" else "video" if ac == "none" else "video+audio"
+              res = f.get("resolution")
+              if not res and f.get("width") and f.get("height"):
+                  res = f"{f['width']}x{f['height']}"
+              tbr = f"{round(f['tbr'])}k" if f.get("tbr") else "-"
+              cells = [esc(f.get("format_id")), esc(f.get("ext")), esc(res), esc(f.get("fps")),
+                       kind, codec(vc), codec(ac), tbr, size(f), esc(f.get("protocol")),
+                       esc(f.get("format_note"))]
+              print("| " + " | ".join(cells) + " |")
+
+          video = [f for f in formats if f.get("vcodec") not in (None, "none")]
+          if video:
+              best = max(video, key=lambda f: (f.get("height") or 0, f.get("tbr") or 0))
+              print()
+              print(f"⭐ **بهترین کیفیت (حدس):** `{esc(best.get('format_id'))}` — یا بنویس `best` تا خودکار انتخاب بشه.")
+          TABLE
+
+          echo "✅ helper scripts ready in $RUNNER_TEMP"
+
+      # ============================================================
+      # کوکی (اختیاری)
+      # ============================================================
+      - name: 🍪 Prepare cookies
+        if: ${{ inputs.use_cookies }}
+        env:
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          [ -n "$YTDLP_COOKIES" ] || fail "use_cookies=true است ولی secret با نام YTDLP_COOKIES تعریف نشده."
+          f="$RUNNER_TEMP/cookies.txt"
+          ( umask 077; printf '%s\n' "$YTDLP_COOKIES" | tr -d '\r' > "$f" )
+          if ! awk -F'\t' 'NF >= 7 { ok = 1 } END { exit !ok }' "$f"; then
+            warn "فایل کوکی فرمت Netscape (ستون‌های جداشده با Tab) به نظر نمی‌رسد."
+          fi
+          echo "COOKIES_FILE=$f" >> "$GITHUB_ENV"
+          echo "🍪 کوکی آماده شد (محتوا چاپ نمی‌شود)."
+
+      # ============================================================
+      # بازیابی و آماده‌سازی yt-dlp
+      # ============================================================
+      - name: Restore cached Python site-packages
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.local/lib/python3.12/site-packages
+            ~/.local/bin
+          key: pysite-2026.10.26-0.15.0-${{ runner.os }}
+
+      - name: Set up yt-dlp
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          if ! command -v yt-dlp >/dev/null 2>&1; then
+            [ "$ALLOW_FALLBACK_INSTALL" = "true" ] || fail "کش yt-dlp پیدا نشد! ابتدا ورک‌فلوی «Setup Build Cache» را اجرا کن."
+            warn "کش yt-dlp پیدا نشد؛ نصب آخرین نسخه با pip (ممکن است با نسخه‌ی کش‌شده فرق کند)."
+            python3 -m pip install --user --break-system-packages --quiet -U "yt-dlp[default,curl-cffi]"
+          fi
+          yt-dlp --version
+
+      # ============================================================
+      # بازیابی و آماده‌سازی FFmpeg (فقط حالت دانلود)
+      # ============================================================
+      - name: Restore cached FFmpeg (with SVT-AV1)
+        if: ${{ steps.plan.outputs.mode == 'download' }}
+        uses: actions/cache/restore@v5
+        with:
+          path: ./ffmpeg-static
+          key: ffmpeg-7.1-svtav1-3.0.2-prebuilt-true-${{ runner.os }}
+
+      - name: Set up FFmpeg
+        if: ${{ steps.plan.outputs.mode == 'download' }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          FF_DIR="$GITHUB_WORKSPACE/ffmpeg-static/bin"
+          need_apt=false
+          if [ -x "$FF_DIR/ffmpeg" ]; then
+            export PATH="$FF_DIR:$PATH"
+            echo "$FF_DIR" >> "$GITHUB_PATH"
+            echo "✅ FFmpeg از کش: $FF_DIR"
+            if ! command -v ffprobe >/dev/null 2>&1; then need_apt=true; fi
+          else
+            need_apt=true
+          fi
+          if [ "$need_apt" = true ]; then
+            [ "$ALLOW_FALLBACK_INSTALL" = "true" ] || fail "کش FFmpeg پیدا نشد! ابتدا ورک‌فلوی «Setup Build Cache» را اجرا کن."
+            warn "FFmpeg (یا ffprobe) در کش نبود؛ نصب از apt (نسخه‌ی متفاوت از نسخه‌ی کش‌شده)."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+
+      # ============================================================
+      # aria2 (فقط اگر دانلودر aria2c انتخاب شده)
+      # ============================================================
+      - name: Restore cached aria2
+        if: ${{ steps.plan.outputs.mode == 'download' && inputs.downloader == 'aria2c' }}
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/aria2-bin
+          key: aria2-${{ runner.os }}-v1.37.0
+
+      - name: Set up aria2
+        if: ${{ steps.plan.outputs.mode == 'download' && inputs.downloader == 'aria2c' }}
+        run: |
+          set -euo pipefail
+          if [ -f /tmp/aria2-bin/aria2c ]; then
+            sudo cp /tmp/aria2-bin/aria2c /usr/local/bin/aria2c
+            sudo chmod +x /usr/local/bin/aria2c
+          fi
+          # باینری کش‌شده ممکن است کتابخانه‌های لازمش را نداشته باشد → اعتبارسنجی
+          if ! aria2c --version >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq aria2
+          fi
+          aria2c --version > /tmp/aria2.txt
+          head -n 1 /tmp/aria2.txt
+
+      # ============================================================
+      # تأیید ابزارها
+      # ============================================================
+      - name: ✅ Verify tooling
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+
+          echo "--- yt-dlp ---"
+          yt-dlp --version
+          python3 -c "import curl_cffi; print('curl_cffi:', curl_cffi.__version__)" 2>/dev/null \
+            || warn "curl_cffi نصب نیست؛ --impersonate غیرفعال می‌شود."
+
+          yt-dlp --list-impersonate-targets > /tmp/imp.txt 2>&1 || true
+          IMP_OK=false
+          if awk 'tolower($0) ~ /chrome/ && tolower($0) !~ /unavailable/ { f = 1 } END { exit !f }' /tmp/imp.txt; then
+            IMP_OK=true
+          fi
+          echo "IMPERSONATE_OK=$IMP_OK" >> "$GITHUB_ENV"
+          echo "impersonation: $IMP_OK"
+
+          yt-dlp --help > /tmp/ytdlp-help.txt 2>&1 || true
+          if command -v node >/dev/null 2>&1 && grep -q -e '--js-runtimes' /tmp/ytdlp-help.txt; then
+            echo "YTDLP_JS_OK=true" >> "$GITHUB_ENV"
+            echo "JS runtime: node $(node --version)"
+          fi
+          if ! python3 -c "import yt_dlp_ejs" 2>/dev/null; then
+            echo "ℹ️ yt-dlp-ejs نصب نیست؛ برای YouTube در extra_ytdlp_args بنویس: --remote-components ejs:github"
+          fi
+
+      - name: ✅ Verify FFmpeg
+        if: ${{ steps.plan.outputs.mode == 'download' }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+
+          echo "--- FFmpeg ---"
+          ffmpeg -hide_banner -version > /tmp/ffv.txt
+          head -n 1 /tmp/ffv.txt
+          ffprobe -hide_banner -version > /tmp/ffpv.txt
+          head -n 1 /tmp/ffpv.txt
+
+          ffmpeg -hide_banner -encoders > /tmp/encoders.txt 2>/dev/null
+          echo "--- Codecs ---"
+          for codec in libx264 libx265 libsvtav1 libopus aac; do
+            if grep -q " $codec " /tmp/encoders.txt; then echo "✅ $codec"; else echo "❌ $codec NOT available"; fi
+          done
+
+          if [ "$IN_COMPRESS" = true ]; then
+            grep -q " $CFG_VCODEC " /tmp/encoders.txt || fail "انکودر $CFG_VCODEC در این FFmpeg موجود نیست."
+            grep -q " $CFG_ACODEC " /tmp/encoders.txt || fail "انکودر $CFG_ACODEC در این FFmpeg موجود نیست."
+          fi
+
+          echo "--- Disk ---"
+          df -h . | tail -n 2
+
+      # ============================================================
+      # لیست فرمت‌ها (فقط وقتی format_id خالی است)
+      # ============================================================
+      - name: 📋 List formats
+        if: ${{ steps.plan.outputs.mode == 'list' }}
+        env:
+          YTDLP_PROXY: ${{ secrets.YTDLP_PROXY }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          build_ytdlp_common
+          impersonation_targets
+
+          echo "🔍 در حال دریافت لیست کیفیت‌ها..."
+          ok=false
+          for tgt in "${TARGETS[@]}"; do
+            imp_args "$tgt"
+            echo "── تلاش با impersonate=$tgt"
+            if yt-dlp -J "${YT_COMMON[@]}" "${IMP[@]}" \
+                 --compat-option manifest-filesize-approx \
+                 -- "$IN_URL" > /tmp/info.json 2> /tmp/info.err; then
+              ok=true
+              break
+            fi
+            tail -n 5 /tmp/info.err || true
+          done
+
+          if [ "$ok" != true ]; then
+            echo "❌ Extraction failed:"
+            cat /tmp/info.err
+            {
+              echo "### ⚠️ دریافت لیست کیفیت‌ها شکست خورد"
+              echo "سایت احتمالاً **کوکی** می‌خواهد یا IP گیت‌هاب را بلاک کرده (راه‌حل: use_cookies / secret به نام YTDLP_PROXY)."
+              echo ""
+              echo '```'
+              tail -n 20 /tmp/info.err
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            fail "دریافت لیست کیفیت‌ها ناموفق بود."
+          fi
+
+          if ! python3 "$RUNNER_TEMP/formats_table.py" /tmp/info.json > /tmp/report.md 2> /tmp/report.err; then
+            cat /tmp/report.err || true
+            {
+              echo "### ⚠️ فرمت قابل‌دانلودی پیدا نشد"
+              echo "لینک به یک ویدیوی تکی اشاره نمی‌کند (شاید پلی‌لیست یا صفحه‌ی بدون ویدیو است)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            fail "هیچ فرمتی برای این لینک پیدا نشد."
+          fi
+
+          {
+            cat /tmp/report.md
+            echo ""
+            echo '💡 **قدم بعدی:** شناسه‌ی فرمت را کپی کن، فیلد `format_id` را پر کن و دوباره اجرا کن.'
+            echo ""
+            echo "<details><summary>🔍 خروجی خام -F</summary>"
+            echo ""
+            echo '```'
+            yt-dlp --load-info-json /tmp/info.json -F 2>/dev/null || echo "(خروجی خام در دسترس نیست)"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "✅ جدول کیفیت‌ها در Summary نوشته شد."
+
+      # ============================================================
+      # دانلود
+      # ============================================================
+      - name: 📥 Download
+        id: download
+        if: ${{ steps.plan.outputs.mode == 'download' }}
+        timeout-minutes: 150
+        env:
+          YTDLP_PROXY: ${{ secrets.YTDLP_PROXY }}
+          PLAN_FORMAT: ${{ steps.plan.outputs.format_id }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/lib.sh"
+          build_ytdlp_common
+          impersonation_targets
+
+          # ---------- ساخت format spec ----------
+          re_id='^[A-Za-z0-9._-]+$'
+          case "$PLAN_FORMAT" in
+            best)  FORMAT_SPEC='bv*+ba/b' ;;
+            worst) FORMAT_SPEC='wv*+wa/w' ;;
+            b|w|ba|bv|wa|wv|bestvideo|bestaudio|worstvideo|worstaudio) FORMAT_SPEC="$PLAN_FORMAT" ;;
+            *)
+              if [[ "$PLAN_FORMAT" =~ $re_id ]]; then
+                # شناسه‌ی ساده: با بهترین صدا ادغام می‌شود؛ اگر خودش صدا داشته باشد همان خودش می‌ماند
+                FORMAT_SPEC="${PLAN_FORMAT}+ba/${PLAN_FORMAT}"
+              else
+                FORMAT_SPEC="$PLAN_FORMAT"
+              fi
+              ;;
+          esac
+          echo "📥 Format spec: $FORMAT_SPEC"
+
+          SUB_ARGS=()
+          if [ -n "$CFG_SUBS" ]; then
+            SUB_ARGS=(--write-subs --sub-langs "$CFG_SUBS" --convert-subs srt)
+            echo "💬 زیرنویس: $CFG_SUBS"
+          fi
+
+          # ---------- ترتیب تلاش‌ها ----------
+          ATTEMPTS=()
+          if [ "$IN_DOWNLOADER" = "aria2c" ]; then ATTEMPTS+=("aria2c:${TARGETS[0]}"); fi
+          for t in "${TARGETS[@]}"; do ATTEMPTS+=("native:$t"); done
+
+          ok=false
+          n=0
+          for attempt in "${ATTEMPTS[@]}"; do
+            n=$((n + 1))
+            dl="${attempt%%:*}"
+            tgt="${attempt##*:}"
+            imp_args "$tgt"
+            if [ "$dl" = "aria2c" ]; then
+              DL=(--downloader aria2c
+                  --downloader-args "aria2c:-x16 -s16 -k1M --file-allocation=none --summary-interval=0 --console-log-level=warn")
+            else
+              DL=(--concurrent-fragments 8)
+            fi
+
+            echo "────────────────────────────────────────────"
+            echo "📥 تلاش $n از ${#ATTEMPTS[@]} — دانلودر=$dl، impersonate=$tgt"
+            rm -rf original
+            mkdir -p original
+
+            if yt-dlp "${YT_COMMON[@]}" "${IMP[@]}" "${DL[@]}" "${SUB_ARGS[@]}" \
+                 --merge-output-format mp4 \
+                 -f "$FORMAT_SPEC" \
+                 -o 'original/%(title).150B [%(id).40B].%(ext)s' \
+                 -- "$IN_URL" \
+               && [ -n "$(find original -maxdepth 1 -type f -size +1k ! -name '*.part' ! -name '*.ytdl' -print -quit)" ]; then
+              ok=true
+              echo "✅ دانلود با تلاش $n موفق بود."
+              break
+            fi
+            warn "تلاش $n ناموفق بود."
+          done
+
+          if [ "$ok" != true ]; then
+            {
+              echo "### ⚠️ دانلود ناموفق بود"
+              echo "همه‌ی تلاش‌ها شکست خوردند. اگر خطای 403/429/Sign-in دیدی از use_cookies یا secret به نام YTDLP_PROXY استفاده کن."
+              echo "اگر شناسه‌ی فرمت اشتباه است، با format_id خالی دوباره لیست بگیر یا از best استفاده کن."
+            } >> "$GITHUB_STEP_SUMMARY"
+            fail "دانلود پس از ${#ATTEMPTS[@]} تلاش ناموفق بود."
+          fi
+
+          ls -lh original/
+          echo "--- Disk ---"
+          df -h . | tail -n 2
+
+      # ============================================================
+      # فشرده‌سازی
+      # ============================================================
+      - name: 🗜️ Compress
+        id: compress_step
+        if: ${{ steps.plan.outputs.mode == 'download' && inputs.compress }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          source "$RUNNER_TEMP/lib.sh"
+
+          mkdir -p output
+          : > /tmp/summary.tsv
+
+          # ---------- توابع ----------
+          deliver_original() {   # $1=فایل  $2=دلیل
+            local f="$1" why="$2" sz
+            sz="$(stat -c%s "$f")"
+            cp -f -- "$f" output/
+            printf '%s\t%s\t%s\t%s\t%s\n' "$(basename "$f")" "📄 اصلی" "$(hsize "$sz")" "—" "$why" >> /tmp/summary.tsv
+          }
+
+          ffmpeg -hide_banner -filters > /tmp/filters.txt 2>&1 || true
+          has_filter() { grep -q " $1 " /tmp/filters.txt; }
+
+          # ---------- فایل‌های ورودی ----------
+          mapfile -d '' -t FILES < <(find original -maxdepth 1 -type f \( \
+              -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.mov' -o -iname '*.m4v' \
+              -o -iname '*.ts' -o -iname '*.flv' -o -iname '*.avi' -o -iname '*.mpg' -o -iname '*.mpeg' \
+              -o -iname '*.3gp' -o -iname '*.ogv' -o -iname '*.m4a' -o -iname '*.mp3' -o -iname '*.opus' \
+              -o -iname '*.aac' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.mka' \) -print0 | sort -z)
+          if [ "${#FILES[@]}" -eq 0 ]; then fail "هیچ فایل مدیایی در پوشه‌ی original پیدا نشد."; fi
+
+          idx=0
+          for IN in "${FILES[@]}"; do
+            idx=$((idx + 1))
+            name="$(basename "$IN")"
+            stem="${name%.*}"
+            IN_SIZE="$(stat -c%s "$IN")"
+            echo "════════════════════════════════════════════════════════"
+            echo "🎞️  [$idx/${#FILES[@]}] $name ($(hsize "$IN_SIZE"))"
+
+            # ---------- بررسی ورودی ----------
+            if ! load_probe "$IN"; then
+              warn "ffprobe روی «$name» شکست خورد؛ نسخه‌ی اصلی تحویل داده می‌شود."
+              deliver_original "$IN" "ffprobe ناموفق"
+              continue
+            fi
+            if [ "$HAS_VIDEO" != 1 ]; then
+              echo "🔈 فایل فقط صدا دارد؛ بدون تغییر تحویل داده می‌شود."
+              deliver_original "$IN" "فقط صدا — بدون تغییر"
+              continue
+            fi
+            IN_DUR="$DURATION"
+            echo "ورودی: ${V_CODEC} ${V_W}x${V_H} pix=${V_PIX} trc=${V_TRC:-?} fps=${V_RFR:-?} صدا=${A_COUNT} کانال=${A_CH} مدت=$(fmt_dur "$IN_DUR")"
+
+            # ---------- فضای دیسک ----------
+            AVAIL="$(df --output=avail -B1 . | tail -n 1 | tr -d ' ')"
+            if [ "$AVAIL" -lt $((IN_SIZE / 2)) ]; then
+              warn "فضای دیسک کافی نیست؛ نسخه‌ی اصلی تحویل داده می‌شود."
+              deliver_original "$IN" "فضای دیسک کافی نبود"
+              continue
+            fi
+
+            # ---------- زمان باقی‌مانده ----------
+            NOW="$(date +%s)"
+            LEFT=$(( JOB_LIMIT_MIN * 60 - (NOW - JOB_START_EPOCH) - RESERVE_MIN * 60 ))
+            if [ "$LEFT" -lt 600 ]; then
+              warn "زمان باقی‌مانده‌ی job برای فشرده‌سازی کافی نیست؛ نسخه‌ی اصلی تحویل داده می‌شود."
+              deliver_original "$IN" "زمان کافی نبود"
+              continue
+            fi
+
+            # ---------- فیلترهای تصویر ----------
+            HDR=false
+            case "$V_TRC" in smpte2084|arib-std-b67) HDR=true ;; esac
+
+            VF=()
+            if [ "$CFG_MAX_HEIGHT" != original ] && [ "$V_H" -gt "$CFG_MAX_HEIGHT" ]; then
+              VF+=("scale=-2:${CFG_MAX_HEIGHT}:flags=lanczos")
+              echo "📐 کاهش ارتفاع: ${V_H} → ${CFG_MAX_HEIGHT}"
+            else
+              VF+=("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+            fi
+
+            PIX=yuv420p
+            COLOR_ARGS=()
+            case "$CFG_VCODEC" in
+              libx264)
+                if [ "$HDR" = true ]; then
+                  if has_filter zscale && has_filter tonemap; then
+                    VF+=("zscale=t=linear:npl=100" "format=gbrpf32le" "zscale=p=bt709"
+                         "tonemap=tonemap=hable:desat=0" "zscale=t=bt709:m=bt709:r=tv" "format=yuv420p")
+                    COLOR_ARGS=(-color_primaries bt709 -color_trc bt709 -colorspace bt709)
+                    echo "🌈 منبع HDR است → تبدیل به SDR با tone-map"
+                  else
+                    warn "منبع HDR است ولی zscale/tonemap در FFmpeg نیست؛ رنگ‌ها کم‌رنگ می‌شوند."
+                  fi
+                fi
+                ;;
+              libx265)
+                if [ "$HDR" = true ]; then
+                  PIX=yuv420p10le
+                  echo "🌈 منبع HDR است → خروجی 10-bit با حفظ برچسب‌های رنگ"
+                fi
+                ;;
+              libsvtav1)
+                PIX=yuv420p10le
+                if [ "$HDR" = true ]; then echo "🌈 منبع HDR است → خروجی 10-bit با حفظ برچسب‌های رنگ"; fi
+                ;;
+            esac
+            printf -v VF_STR '%s,' "${VF[@]}"
+            VF_STR="${VF_STR%,}"
+
+            # ---------- پارامترهای ویدیو ----------
+            VARGS=(-c:v "$CFG_VCODEC")
+            case "$CFG_VCODEC" in
+              libx264)
+                VARGS+=(-preset "$CFG_PRESET" -crf "$CFG_CRF" -pix_fmt "$PIX")
+                EXP_CODEC=h264
+                ;;
+              libx265)
+                VARGS+=(-preset "$CFG_PRESET" -crf "$CFG_CRF" -pix_fmt "$PIX" -x265-params log-level=error)
+                if [ "$CFG_OUT_EXT" = mp4 ]; then VARGS+=(-tag:v hvc1); fi   # لازم برای پخش در Safari/iOS
+                EXP_CODEC=hevc
+                ;;
+              libsvtav1)
+                VARGS+=(-preset "$CFG_SVT_PRESET" -crf "$CFG_CRF" -pix_fmt "$PIX")
+                EXP_CODEC=av1
+                ;;
+            esac
+            VARGS+=("${COLOR_ARGS[@]}")
+
+            # ---------- نرخ فریم ----------
+            # منبع CFR → cfr | منبع VFR → vfr (بدون تکرار یا حذف فریم اجباری)
+            FPS_MODE=cfr
+            if [ -n "$V_RFR" ] && [ "$V_RFR" != "$V_AFR" ]; then FPS_MODE=vfr; fi
+
+            # ---------- پارامترهای صدا ----------
+            AARGS=(-c:a "$CFG_ACODEC" -b:a "${CFG_ABITRATE_K}k")
+            if [ "$A_CH" -gt 2 ]; then
+              # libopus با برخی چیدمان‌های چندکاناله خطا می‌دهد؛ بیتریت پایین هم برای 5.1 کافی نیست
+              if [ "$CFG_ACODEC" = libopus ] || [ "$CFG_ABITRATE_K" -lt 192 ]; then
+                AARGS+=(-ac 2)
+                echo "🔉 صدا به استریو تبدیل می‌شود (کانال‌ها: $A_CH)"
+              fi
+            fi
+
+            MOVFLAGS=()
+            if [ "$CFG_OUT_EXT" = mp4 ]; then MOVFLAGS=(-movflags +faststart); fi
+
+            # ---------- نام خروجی ----------
+            OUT="output/${stem}_optimized.${CFG_OUT_EXT}"
+            if [ -e "$OUT" ]; then OUT="output/${stem}_optimized_${idx}.${CFG_OUT_EXT}"; fi
+
+            FF=(ffmpeg -nostdin -y -hide_banner -loglevel warning -stats -stats_period 30
+                -fflags +genpts -avoid_negative_ts make_zero
+                -i "$IN"
+                -map "0:${V_INDEX}" -map '0:a?'
+                -vf "$VF_STR"
+                "${VARGS[@]}"
+                -fps_mode "$FPS_MODE"
+                "${AARGS[@]}"
+                -max_muxing_queue_size 9999
+                "${MOVFLAGS[@]}"
+                "$OUT")
+
+            printf '🎬 '; printf '%q ' "${FF[@]}"; echo
+            echo "⏱️ بودجه‌ی زمانی این فایل: $((LEFT / 60)) دقیقه (ممکن است ساعت‌ها طول بکشد)"
+
+            T0="$(date +%s)"
+            set +e
+            timeout -k 60 "$LEFT" "${FF[@]}"
+            rc=$?
+            set -e
+            ENC_SECS=$(( $(date +%s) - T0 ))
+
+            # ---------- بررسی نتیجه ----------
+            REASON=""
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+              REASON="زمان مجاز job تمام شد"
+            elif [ "$rc" -ne 0 ]; then
+              REASON="ffmpeg با کد $rc خطا داد"
+            elif [ ! -s "$OUT" ]; then
+              REASON="خروجی خالی است"
+            fi
+
+            if [ -z "$REASON" ]; then
+              if ! load_probe "$OUT"; then
+                REASON="خروجی قابل خواندن نیست"
+              elif [ "$HAS_VIDEO" != 1 ] || [ "$V_CODEC" != "$EXP_CODEC" ]; then
+                REASON="کدک خروجی غیرمنتظره است (${V_CODEC:-نامعلوم})"
+              elif ! awk -v a="$IN_DUR" -v b="$DURATION" 'BEGIN { d = a - b; if (d < 0) d = -d; if (a > 0 && d > 3 && d / a > 0.05) exit 1; exit 0 }'; then
+                REASON="مدت خروجی (${DURATION}s) با ورودی (${IN_DUR}s) نمی‌خواند"
+              fi
+            fi
+
+            OUT_SIZE=0
+            if [ -z "$REASON" ]; then
+              OUT_SIZE="$(stat -c%s "$OUT")"
+              if [ "$OUT_SIZE" -ge "$IN_SIZE" ]; then REASON="فشرده‌سازی حجم را کم نکرد"; fi
+            fi
+
+            if [ -n "$REASON" ]; then
+              rm -f -- "$OUT"
+              warn "«$name»: $REASON → نسخه‌ی اصلی تحویل داده می‌شود."
+              deliver_original "$IN" "$REASON"
+              continue
+            fi
+
+            SAVE_PCT="$(awk -v i="$IN_SIZE" -v o="$OUT_SIZE" 'BEGIN { printf "%.0f", (1 - o / i) * 100 }')"
+            echo "📊 حجم اصلی: $(hsize "$IN_SIZE") | حجم فشرده: $(hsize "$OUT_SIZE") | کاهش: ${SAVE_PCT}% | زمان انکود: $(fmt_dur "$ENC_SECS")"
+            printf '%s\t%s\t%s\t%s\t%s\n' "$(basename "$OUT")" "✅ فشرده" "$(hsize "$IN_SIZE")" "$(hsize "$OUT_SIZE")" \
+              "−${SAVE_PCT}% · ${CFG_VCODEC} crf=${CFG_CRF} · $(fmt_dur "$ENC_SECS")" >> /tmp/summary.tsv
+
+            if [ "$IN_KEEP_ORIGINAL" = true ]; then
+              cp -f -- "$IN" output/
+              printf '%s\t%s\t%s\t%s\t%s\n' "$name" "📎 اصلی (ضمیمه)" "$(hsize "$IN_SIZE")" "—" "keep_original" >> /tmp/summary.tsv
+            fi
+          done
+
+          # ---------- زیرنویس‌ها ----------
+          for s in original/*.srt original/*.vtt original/*.ass original/*.lrc; do
+            cp -f -- "$s" output/
+            printf '%s\t%s\t%s\t%s\t%s\n' "$(basename "$s")" "💬 زیرنویس" "$(hsize "$(stat -c%s "$s")")" "—" "" >> /tmp/summary.tsv
+          done
+
+          # ---------- Summary ----------
+          {
+            echo "## 🎬 نتیجه‌ی پردازش"
+            echo ""
+            echo "| فایل | وضعیت | حجم ورودی | حجم خروجی | توضیح |"
+            echo "|---|---|---|---|---|"
+            awk -F'\t' '{ printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5 }' /tmp/summary.tsv
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          ls -lh output/
+
+      # ============================================================
+      # کپی نسخه‌ی اصلی (اگر فشرده‌سازی غیرفعال باشد)
+      # ============================================================
+      - name: 📄 Copy original (no compression)
+        if: ${{ steps.plan.outputs.mode == 'download' && !inputs.compress }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p output
+          for f in original/*; do
+            case "$f" in *.part|*.ytdl|*.temp) continue ;; esac
+            cp -f -- "$f" output/
+          done
+          ls -lh output/
+
+      # ============================================================
+      # بسته‌بندی
+      # ============================================================
+      - name: 📦 Package
+        id: package
+        if: ${{ steps.plan.outputs.mode == 'download' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          source "$RUNNER_TEMP/lib.sh"
+
+          rm -rf artifact
+          mkdir -p artifact
+          files=(output/*)
+          if [ "${#files[@]}" -eq 0 ]; then fail "پوشه‌ی output خالی است."; fi
+
+          if [ "$IN_PACK_7Z" = true ]; then
+            if ! command -v 7z >/dev/null 2>&1; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full
+            fi
+            echo "📦 بسته‌بندی با 7z..."
+            rc=0
+            ( cd output && 7z a -t7z -mx=9 -mfb=273 -ms=on -mmt=on -bd ../artifact/video.7z ./* ) || rc=$?
+            if [ "$rc" -ge 2 ]; then fail "7z با کد $rc شکست خورد."; fi
+          else
+            echo "📁 ارسال مستقیم"
+            cp -f -- "${files[@]}" artifact/
+          fi
+
+          payload=(artifact/*)
+          {
+            echo ""
+            echo "### 📊 فایل نهایی"
+            echo '```'
+            ls -lh artifact/
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${#payload[@]}" -eq 1 ]; then
+            # یک فایل → آپلود مستقیم بدون zip؛ نام امن (مسیر به‌عنوان glob تفسیر می‌شود)
+            base="$(basename "${payload[0]}")"
+            ext="${base##*.}"
+            stem="${base%.*}"
+            if [ "$ext" = "$base" ]; then ext=bin; fi
+            safe_stem="${stem//[^[:alnum:]._ -]/_}"
+            safe_stem="${safe_stem:0:120}"
+            if [ -z "$safe_stem" ]; then safe_stem=video; fi
+            safe="${safe_stem}.${ext}"
+            if [ "$safe" != "$base" ]; then mv -- "${payload[0]}" "artifact/$safe"; fi
+            {
+              echo "single=true"
+              echo "single_path=artifact/$safe"
+            } >> "$GITHUB_OUTPUT"
+            echo "SHA256:" >> "$GITHUB_STEP_SUMMARY"
+            ( cd artifact && sha256sum -- "$safe" ) >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "single=true → آپلود مستقیم: artifact/$safe"
+          else
+            ( cd artifact && sha256sum -- * > /tmp/SHA256SUMS.txt && mv /tmp/SHA256SUMS.txt SHA256SUMS.txt )
+            echo "SHA256:" >> "$GITHUB_STEP_SUMMARY"
+            cat artifact/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "single=false" >> "$GITHUB_OUTPUT"
+            ls -lh artifact/
+          fi
+
+      # ============================================================
+      # آپلود
+      # ============================================================
+      - name: ⬆️ Upload (single file, no zip)
+        id: upload_single
+        if: ${{ steps.plan.outputs.mode == 'download' && steps.package.outputs.single == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.single_path }}
+          archive: false
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+      - name: ⬆️ Upload (multiple files)
+        id: upload_zip
+        if: ${{ steps.plan.outputs.mode == 'download' && steps.package.outputs.single == 'false' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: final-video
+          path: artifact/
+          retention-days: ${{ inputs.retention_days }}
+          compression-level: 0
+          if-no-files-found: error
+
+      # ============================================================
+      # نجات: اگر دانلود موفق بود ولی مراحل بعد خراب شد، فایل اصلی را نگه دار
+      # ============================================================
+      - name: 🛟 Rescue — upload downloaded original
+        if: ${{ always() && steps.plan.outputs.mode == 'download' && steps.download.outcome == 'success' && steps.upload_single.outcome != 'success' && steps.upload_zip.outcome != 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rescued-original
+          path: original/
+          retention-days: ${{ inputs.retention_days }}
+          compression-level: 0
+          if-no-files-found: warn
+
+      # ============================================================
+      # پاک‌سازی
+      # ============================================================
+      - name: 🧹 Cleanup secrets
+        if: ${{ always() }}
+        run: |
+          rm -f -- "$RUNNER_TEMP/cookies.txt" || true
