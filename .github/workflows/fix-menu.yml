@@ -1,6 +1,6 @@
-name: stage5-stabilize
+name: stage5b-stabilize
 on:
-  workflow_dispatch:
+  workflow_dispatch
 permissions:
   contents: write
 jobs:
@@ -9,57 +9,79 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Idempotent overlay + retain wrappers + abort-message hook
+      - name: Idempotent overlay + retain wrappers + abort capture + thread guard
         run: |
           python3 - <<'PY'
-          import sys
-          def rep(path,old,new):
-              s=open(path,encoding='utf-8').read()
-              if old in s:
-                  open(path,'w',encoding='utf-8').write(s.replace(old,new,1)); print('patched',path)
-              elif new in s:
-                  print('already',path)
-              else:
-                  print('MISS',path,repr(old[:70])); sys.exit(1)
+          import re,sys
+          p='agent/overlay.js'
+          s=open(p,encoding='utf-8').read()
 
-          # attach: idempotent per decor + retain decor
-          rep('agent/overlay.js',
-          """              diag('attach');
-              detach();
-              const N=natives();
-              const decor=activity.getWindow().getDecorView();
-              currentDecor=decor;""",
-          """              const decor=activity.getWindow().getDecorView();
-              if(currentDecor && overlayView && currentDecor.equals(decor)){ diag('already attached'); return; }
-              diag('attach');
-              detach();
-              const N=natives();
-              currentDecor=Java.retain(decor);""")
-          # retain view/proxy so handles stay valid across scopes
-          rep('agent/overlay.js','overlayView=v;','overlayView=Java.retain(v);')
-          rep('agent/overlay.js','proxy=ET.$new(activity);','proxy=Java.retain(ET.$new(activity));')
-          # do not churn on pause/destroy; surfaceDestroyed handles renderer stop
-          rep('agent/overlay.js','onActivityPaused(a){ detach(); },','onActivityPaused(a){},')
-          rep('agent/overlay.js','onActivityDestroyed(a){ detach(); }','onActivityDestroyed(a){}')
-          # stop retry once attached
-          rep('agent/overlay.js','if(n++>=6) return;',
-              'if(n++>=6 || (currentDecor&&overlayView)) return;')
+          if 'already attached' in s:
+              print('attach idempotence already present')
+          else:
+              pat=re.compile(r"diag\('attach'\);\s*detach\(\);\s*const N=natives\(\);\s*const decor=activity\.getWindow\(\)\.getDecorView\(\);\s*currentDecor=decor;")
+              new=("const decor=activity.getWindow().getDecorView();\n"
+                   "    if(currentDecor && overlayView && currentDecor.equals(decor)){ diag('already attached'); return; }\n"
+                   "    diag('attach');\n"
+                   "    detach();\n"
+                   "    const N=natives();\n"
+                   "    currentDecor=Java.retain(decor);")
+              s2,n=pat.subn(new,s,count=1)
+              if n==0:
+                  i=s.find("diag('attach')")
+                  print('MISS attach block; context follows:')
+                  print(repr(s[max(0,i-200):i+400]))
+                  sys.exit(1)
+              s=s2; print('attach block patched')
 
-          # capture abort reason before SIGABRT
-          rep('agent/index.js',"diag('agent top-level');",
-          """try{
-            const sm=Module.findExportByName('libc.so','android_set_abort_message');
-            if(sm) Interceptor.attach(sm,{onEnter(a){ try{ send({t:'diag',msg:'ABORT_MSG '+a[0].readCString()}); }catch(e){} }});
-            const ab=Module.findExportByName('libc.so','abort');
-            if(ab) Interceptor.attach(ab,{onEnter(){ try{ send({t:'diag',msg:'ABORT called'}); }catch(e){} }});
-          }catch(e){}
-          diag('agent top-level');""")
+          def rep1(old,new):
+              global s
+              if old in s: s=s.replace(old,new,1); print('patched:',old[:45])
+              elif new in s: print('already:',new[:45])
+              else: print('MISS:',old[:70]); sys.exit(1)
+
+          rep1('overlayView=v;','overlayView=Java.retain(v);')
+          rep1('proxy=ET.$new(activity);','proxy=Java.retain(ET.$new(activity));')
+          rep1('onActivityPaused(a){ detach(); },','onActivityPaused(a){},')
+          rep1('onActivityDestroyed(a){ detach(); }','onActivityDestroyed(a){}')
+          rep1('if(n++>=6) return;','if(n++>=6 || (currentDecor&&overlayView)) return;')
+          open(p,'w',encoding='utf-8').write(s)
+
+          p2='agent/index.js'
+          t=open(p2,encoding='utf-8').read()
+          if 'ABORT_MSG' in t:
+              print('abort hooks already present')
+          else:
+              old="diag('agent top-level');"
+              new=("try{\n"
+                   "  const sm=Module.findExportByName('libc.so','android_set_abort_message');\n"
+                   "  if(sm) Interceptor.attach(sm,{onEnter(a){ try{ send({t:'diag',msg:'ABORT_MSG '+a[0].readCString()}); }catch(e){} }});\n"
+                   "  const ab=Module.findExportByName('libc.so','abort');\n"
+                   "  if(ab) Interceptor.attach(ab,{onEnter(){ try{ send({t:'diag',msg:'ABORT called'}); }catch(e){} }});\n"
+                   "}catch(e){}\n"
+                   "diag('agent top-level');")
+              if old not in t: print('MISS index diag line'); sys.exit(1)
+              open(p2,'w',encoding='utf-8').write(t.replace(old,new,1))
+              print('abort hooks added')
+
+          p3='native/renderer.cpp'
+          r=open(p3,encoding='utf-8').read()
+          def rep3(old,new):
+              global r
+              if old in r: r=r.replace(old,new,1); print('patched renderer:',old[:45])
+              elif new in r: print('already renderer:',new[:45])
+              else: print('MISS renderer:',old[:70]); sys.exit(1)
+          rep3('g_run.store(true); g_thr=std::thread(renderMain);',
+               'if(g_thr.joinable()) g_thr.join();\n  g_run.store(true); g_thr=std::thread(renderMain);')
+          rep3('eglSwapBuffers(dpy,surf);',
+               'if(!eglSwapBuffers(dpy,surf)){ static int se=0; if((se++%120)==0) diag::log("eglSwapBuffers failed err=0x%x",eglGetError()); }')
+          open(p3,'w',encoding='utf-8').write(r)
           print('PATCHES OK')
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add agent
-          git diff --cached --quiet || { git commit -m "stage5: idempotent overlay, retain wrappers, abort-message capture [skip ci]"; git push; }
+          git add agent native
+          git diff --cached --quiet || { git commit -m "stage5b: idempotent attach, retain wrappers, abort capture, thread/swap guards [skip ci]"; git push; }
 
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
@@ -143,7 +165,7 @@ jobs:
       - name: Upload clean artifact (3 files only)
         uses: actions/upload-artifact@v4
         with:
-          name: libtool-stage5
+          name: libtool-stage5b
           path: |
             out/tooltest.apk
             out/libtool-arm64-v8a.so
