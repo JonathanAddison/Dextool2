@@ -139,10 +139,14 @@ jobs:
                       return min(REQUEST_BUDGET, 50)
               return REQUEST_BUDGET
           MAX_CALLS = resolve_request_budget()
-          MAX_BATCH_CHARS = 90000
-          MAX_BATCH_FILES = 6
+          # Keep ordinary prompts deliberately small. Oversized responses are handled by
+          # recursive batch splitting below; a truncated JSON response is never applied.
+          MAX_BATCH_CHARS = 24000
+          MAX_BATCH_FILES = 2
           MAX_FILE_BYTES = 100000
-          MAX_OUTPUT_TOKENS = 40000
+          MAX_OUTPUT_TOKENS = 16000
+          REVIEW_CALL_RESERVE = 3  # final QA + diagnosis + independent repair verifier
+          review_deferred = False
           calls = 0
           prompt_tokens = 0
           completion_tokens = 0
@@ -337,6 +341,9 @@ jobs:
                   batches.append(current)
               return batches
 
+          class TruncatedResponse(RuntimeError):
+              """The provider stopped generation at its output-token ceiling."""
+
           def api_call(messages, schema_name, schema, max_tokens=MAX_OUTPUT_TOKENS):
               global calls, prompt_tokens, completion_tokens, last_request_at
               if not API_KEY:
@@ -387,7 +394,9 @@ jobs:
                       completion_tokens += int(usage.get("completion_tokens", 0) or 0)
                       choice = (data.get("choices") or [{}])[0]
                       if choice.get("finish_reason") == "length":
-                          raise RuntimeError("Model response was truncated (finish_reason=length); reduce batch size or retry with a smaller repository slice")
+                          raise TruncatedResponse(
+                              f"Model response was truncated (finish_reason=length; max_tokens={max_tokens})"
+                          )
                       content = (choice.get("message") or {}).get("content", "")
                       if isinstance(content, list):
                           content = "".join(x.get("text", "") for x in content if isinstance(x, dict))
@@ -456,7 +465,7 @@ jobs:
               + PROJECT_PROFILE
           )
 
-          def model_review(batch, architecture, pass_number):
+          def model_review(batch, architecture, pass_number, review_only=False):
               files_payload = "\n\n".join(
                   f"===== BEGIN FILE: {x['path']} =====\n{x['content']}\n===== END FILE: {x['path']} ====="
                   for x in batch
@@ -500,8 +509,14 @@ jobs:
                       "necessary corrections. Do not undo a sound fix. Do not make cosmetic rewrites. If uncertain, "
                       "report the concern and leave the code unchanged. Return COMPLETE file contents for changed files."
                   )
+              if review_only:
+                  task = (
+                      f"PASS {pass_number} — FINDINGS-ONLY FALLBACK. The prior full-file response exceeded the model output limit. "
+                      "Perform a concise, evidence-based review of this smaller slice. Return findings only; the changes array MUST be empty. "
+                      "Do not attempt to reproduce or rewrite source files. Keep each finding concise and actionable."
+                  )
               prompt = (
-                  f"Repository: {REPO}\n\nARCHITECTURE CONTEXT:\n{architecture}\n\n"
+                  f"Repository: {REPO}\n\nARCHITECTURE CONTEXT:\n{architecture[:5000]}\n\n"
                   f"{task}\n\n"
                   "For each finding, provide severity, path, line (or 'unknown'), issue, impact, and recommendation. "
                   "For changes, provide exact path, complete UTF-8 file content, reason, and finding_ids. "
@@ -515,7 +530,51 @@ jobs:
               return api_call([
                   {"role": "system", "content": SYSTEM_MESSAGE},
                   {"role": "user", "content": prompt}
-              ], "repository_review", REVIEW_SCHEMA)
+              ], "repository_review_findings_only" if review_only else "repository_review",
+                 REVIEW_SCHEMA, max_tokens=5000 if review_only else MAX_OUTPUT_TOKENS)
+
+          def model_review_resilient(batch, architecture, pass_number):
+              """Retry truncated reviews with smaller slices; never apply incomplete output."""
+              global review_deferred
+              try:
+                  if calls >= max(1, MAX_CALLS - REVIEW_CALL_RESERVE):
+                      raise RuntimeError("Review budget reserve reached; preserving calls for final QA/repair")
+                  return model_review(batch, architecture, pass_number)
+              except TruncatedResponse as exc:
+                  if len(batch) > 1:
+                      midpoint = max(1, len(batch) // 2)
+                      print(f"{exc}; splitting {len(batch)} files into {midpoint}+{len(batch)-midpoint} files")
+                      left = model_review_resilient(batch[:midpoint], architecture, pass_number)
+                      right = model_review_resilient(batch[midpoint:], architecture, pass_number)
+                      return {
+                          "summary": (left.get("summary", "") + " | " + right.get("summary", "")).strip(" |"),
+                          "findings": left.get("findings", []) + right.get("findings", []),
+                          "changes": left.get("changes", []) + right.get("changes", [])
+                      }
+                  # A single large file may still be too expensive to return in full. Ask for
+                  # concise findings only and explicitly mark the repair pass as incomplete.
+                  try:
+                      if calls >= max(1, MAX_CALLS - REVIEW_CALL_RESERVE):
+                          raise RuntimeError("No safe API budget remains for findings-only fallback")
+                      review_deferred = True
+                      result = model_review(batch, architecture, pass_number, review_only=True)
+                      for item in batch:
+                          skipped.append((item["path"], "findings-only review completed; automated rewrite deferred after output truncation"))
+                      result["changes"] = []
+                      result["summary"] = (result.get("summary", "") + " [REPAIR DEFERRED: output limit]").strip()
+                      return result
+                  except Exception as fallback_exc:
+                      review_deferred = True
+                      for item in batch:
+                          skipped.append((item["path"], f"review/repair deferred after output truncation: {fallback_exc}"))
+                      return {"summary": "Review deferred: model output limit", "findings": [], "changes": []}
+              except RuntimeError as exc:
+                  if "budget" in str(exc).lower() or "reserve" in str(exc).lower():
+                      review_deferred = True
+                      for item in batch:
+                          skipped.append((item["path"], f"not reviewed: {exc}"))
+                      return {"summary": f"Review deferred: {exc}", "findings": [], "changes": []}
+                  raise
 
           def safe_new_file_path(rel, path):
               if not rel or len(rel) > 240 or any(ch in rel for ch in ("\\", "\n", "\r", "\x00")) or rel.startswith(":") or Path(rel).is_absolute() or ".." in Path(rel).parts:
@@ -611,7 +670,7 @@ jobs:
               selected_batches = batches[:max_batches]
               pending_batches = batches[max_batches:]
               manifest = "\n".join(f"{status}: {path} ({note})" for path, status, note in inventory)
-              manifest = manifest[:55000]
+              manifest = manifest[:30000]
               context_files = []
               context_candidates = {
                   "README.md", "README", "CMakeLists.txt", "native/state.h", "native/exports.map",
@@ -623,7 +682,7 @@ jobs:
               for x in editable:
                   if (x["path"] in context_candidates or Path(x["path"]).name in {"pyproject.toml", "package.json", "Cargo.toml", "go.mod", "Makefile", "requirements.txt"}) and len(x["content"]) < 30000:
                       context_files.append(f"--- {x['path']} ---\n{x['content']}")
-              context_block = "\n\n".join(context_files)[:50000]
+              context_block = "\n\n".join(context_files)[:24000]
               readonly_build_context = []
               readonly_build_names = LOCK_NAMES | {
                   "gradle-wrapper.properties", "gradle.properties", "settings.gradle",
@@ -641,7 +700,7 @@ jobs:
                                   readonly_build_context.append(f"--- READ-ONLY BUILD CONFIG: {rel} ---\n{text_value}")
                       except Exception:
                           pass
-              readonly_build_context = "\n\n".join(readonly_build_context)[:40000]
+              readonly_build_context = "\n\n".join(readonly_build_context)[:20000]
               architecture_prompt = (
                   f"Analyze this repository as a principal Android NDK/C++/JNI and Frida GumJS software architect. "
                   f"Identify the real build graph and external build prerequisites, target ABIs/API levels, "
@@ -657,39 +716,52 @@ jobs:
               architecture_obj = api_call([
                   {"role": "system", "content": SYSTEM_MESSAGE},
                   {"role": "user", "content": architecture_prompt}
-              ], "repository_architecture", ARCH_SCHEMA, max_tokens=6000)
+              ], "repository_architecture", ARCH_SCHEMA, max_tokens=4000)
               architecture = json.dumps(architecture_obj, ensure_ascii=False, indent=2)
               (REPORT / "ARCHITECTURE.json").write_text(architecture, encoding="utf-8")
 
               batch_summaries = []
+              deferred_batches = []
               for index, batch in enumerate(selected_batches, start=1):
+                  if calls >= max(1, MAX_CALLS - REVIEW_CALL_RESERVE):
+                      deferred_batches.extend(selected_batches[index - 1:])
+                      break
                   allowed = {x["path"] for x in batch}
                   batch_summaries.append({"batch": index, "files": sorted(allowed), "pass1": "not started", "pass2": "not started"})
-                  # Pass 1: investigate and repair.
-                  first = model_review(batch, architecture, 1)
-                  for finding in first.get("findings", []):
-                      finding["pass"] = 1
-                      findings.append(finding)
-                  applied1 = apply_changes({"findings": [], "changes": first.get("changes", [])}, allowed, 1)
-                  batch_summaries[-1]["pass1"] = first.get("summary", "")
-                  # Pass 2 sees the updated file content.
-                  current = []
-                  current_paths = set()
-                  for original in batch:
-                      p = ROOT / original["path"]
-                      current.append({**original, "content": p.read_text(encoding="utf-8")})
-                      current_paths.add(original["path"])
-                  for rel in sorted(set(applied1) - current_paths):
-                      p = ROOT / rel
-                      current.append({"path": rel, "content": p.read_text(encoding="utf-8"), "size": p.stat().st_size})
-                  allowed.update(applied1)
-                  second = model_review(current, architecture, 2)
-                  for finding in second.get("findings", []):
-                      finding["pass"] = 2
-                      findings.append(finding)
-                  applied2 = apply_changes({"findings": [], "changes": second.get("changes", [])}, allowed, 2)
-                  batch_summaries[-1]["pass2"] = second.get("summary", "")
-                  batch_summaries[-1]["changed_files"] = sorted(set(applied1 + applied2))
+                  try:
+                      # Pass 1: adaptive review/repair. A truncated multi-file response is split
+                      # recursively; a truncated single-file rewrite falls back to findings-only.
+                      first = model_review_resilient(batch, architecture, 1)
+                      for finding in first.get("findings", []):
+                          finding["pass"] = 1
+                          findings.append(finding)
+                      applied1 = apply_changes({"findings": [], "changes": first.get("changes", [])}, allowed, 1)
+                      batch_summaries[-1]["pass1"] = first.get("summary", "")
+                      # Pass 2 sees the updated file content.
+                      current = []
+                      current_paths = set()
+                      for original in batch:
+                          p = ROOT / original["path"]
+                          current.append({**original, "content": p.read_text(encoding="utf-8")})
+                          current_paths.add(original["path"])
+                      for rel in sorted(set(applied1) - current_paths):
+                          p = ROOT / rel
+                          current.append({"path": rel, "content": p.read_text(encoding="utf-8"), "size": p.stat().st_size})
+                      allowed.update(applied1)
+                      second = model_review_resilient(current, architecture, 2)
+                      for finding in second.get("findings", []):
+                          finding["pass"] = 2
+                          findings.append(finding)
+                      applied2 = apply_changes({"findings": [], "changes": second.get("changes", [])}, allowed, 2)
+                      batch_summaries[-1]["pass2"] = second.get("summary", "")
+                      batch_summaries[-1]["changed_files"] = sorted(set(applied1 + applied2))
+                  except Exception as batch_exc:
+                      review_deferred = True
+                      batch_summaries[-1]["error"] = f"{type(batch_exc).__name__}: {batch_exc}"
+                      deferred_batches.extend(selected_batches[index - 1:])
+                      print(f"Batch {index} deferred without applying incomplete output: {batch_exc}")
+                      break
+              pending_batches.extend(deferred_batches)
 
               # Independent final review of the patch set. No further edits are made in this QA step.
               diff_proc = run_git(["diff", "--no-ext-diff", "--", ".", ":!.ai-review"])
@@ -698,24 +770,28 @@ jobs:
               if calls < MAX_CALLS:
                   qa_prompt = (
                       f"Independently assess the resulting repository changes. Repository: {REPO}. "
-                      "Check whether the fixes are coherent, whether there are obvious regressions, and whether "
-                      "a human should block merging. Do not ask for hidden reasoning. Do not invent tests or claim "
-                      "tests were run. Return concise remaining risks and a release recommendation.\n\n"
-                      f"ARCHITECTURE:\n{architecture}\n\nPATCH (may be truncated):\n{diff_text}"
+                      "Check coherence, likely regressions, and whether a human should block merging. "
+                      "Do not invent tests or claim tests were run. Keep the assessment concise.\n\n"
+                      f"ARCHITECTURE:\n{architecture[:5000]}\n\nPATCH (bounded excerpt):\n{diff_text[:22000]}"
                   )
-                  qa_obj = api_call([
-                      {"role": "system", "content": SYSTEM_MESSAGE},
-                      {"role": "user", "content": qa_prompt}
-                  ], "repository_final_qa", QA_SCHEMA, max_tokens=5000)
-                  (REPORT / "FINAL-QA.json").write_text(json.dumps(qa_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                  try:
+                      qa_obj = api_call([
+                          {"role": "system", "content": SYSTEM_MESSAGE},
+                          {"role": "user", "content": qa_prompt}
+                      ], "repository_final_qa", QA_SCHEMA, max_tokens=3000)
+                      (REPORT / "FINAL-QA.json").write_text(json.dumps(qa_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                  except Exception as qa_exc:
+                      review_deferred = True
+                      (REPORT / "FINAL-QA-ERROR.txt").write_text(str(qa_exc) + "\n", encoding="utf-8")
               else:
-                  raise RuntimeError("No API request remained for final independent QA")
+                  review_deferred = True
+                  (REPORT / "FINAL-QA-ERROR.txt").write_text("No API request remained for final independent QA.\n", encoding="utf-8")
 
               # Validate patch whitespace before deciding whether the run is complete.
               check = run_git(["diff", "--check"])
               (REPORT / "PATCH-CHECK.txt").write_text((check.stdout + check.stderr) or ("PASS\n" if check.returncode == 0 else "FAIL\n"), encoding="utf-8")
               # Complete coverage means every eligible batch received both passes, final QA, and a clean patch check.
-              coverage_complete = len(pending_batches) == 0 and check.returncode == 0
+              coverage_complete = len(pending_batches) == 0 and check.returncode == 0 and not review_deferred and qa_obj is not None
               modified_paths = sorted(originals.keys())
               patch_index = []
               for idx, rel in enumerate(modified_paths, start=1):
@@ -730,10 +806,15 @@ jobs:
                   (PATCH_DIR / patch_name).write_text(patch_text, encoding="utf-8")
                   patch_index.append((rel, patch_name, patch_text.count("\n+"), patch_text.count("\n-")))
 
+              completed_batch_count = sum(
+                  1 for item in batch_summaries
+                  if item.get("pass1") not in ("not started", "")
+                  and item.get("pass2") not in ("not started", "")
+              )
               arch_summary = architecture_obj.get("architecture_summary", "")
               full = []
               effort_label = "max" if MODEL == "meta/muse-wonder" else ("xhigh" if MODEL == "meta/muse-spark-open" else "model default (free tier)")
-              full += ["# Full Repository Audit", "", f"- Repository: `{REPO}`", f"- Model: `{MODEL}`", f"- Reasoning effort: `{effort_label}`", f"- Generated: `{datetime.now(timezone.utc).isoformat()}`", f"- API requests attempted: **{calls}/{MAX_CALLS}**", f"- Tokens (reported by provider): **{prompt_tokens:,} prompt / {completion_tokens:,} completion**", f"- Tracked files inventoried: **{len(inventory)}**", f"- Eligible text files: **{len(editable)}**", f"- Batches: **{len(selected_batches)}/{len(batches)}**", f"- Modified files: **{len(modified_paths)}**", f"- Findings recorded: **{len(findings)}**", f"- Coverage complete: **{'YES' if coverage_complete else 'NO — API budget left some batches unreviewed'}**", "", "## Architecture overview", "", arch_summary, "", "## Main risk priorities", ""]
+              full += ["# Full Repository Audit", "", f"- Repository: `{REPO}`", f"- Model: `{MODEL}`", f"- Reasoning effort: `{effort_label}`", f"- Generated: `{datetime.now(timezone.utc).isoformat()}`", f"- API requests attempted: **{calls}/{MAX_CALLS}**", f"- Tokens (reported by provider): **{prompt_tokens:,} prompt / {completion_tokens:,} completion**", f"- Tracked files inventoried: **{len(inventory)}**", f"- Eligible text files: **{len(editable)}**", f"- Batches completed: **{completed_batch_count}/{len(batches)}**", f"- Modified files: **{len(modified_paths)}**", f"- Findings recorded: **{len(findings)}**", f"- Coverage complete: **{'YES' if coverage_complete else 'NO — one or more review/verification stages were incomplete'}**", "", "## Architecture overview", "", arch_summary, "", "## Main risk priorities", ""]
               full += [f"- {x}" for x in architecture_obj.get("risk_priorities", [])]
               full += ["", "## Cross-file risks", ""]
               full += [f"- {x}" for x in architecture_obj.get("cross_file_risks", [])]
@@ -754,11 +835,13 @@ jobs:
                   full += [f"- `{path}` — {reason}"]
               if not skipped:
                   full += ["None."]
-              full += ["", "## Not reviewed because of request budget", ""]
+              full += ["", "## Not reviewed / deferred", ""]
               for idx, batch in enumerate(pending_batches, start=len(selected_batches) + 1):
                   full += [f"- Batch {idx}: " + ", ".join(x["path"] for x in batch)]
               if not pending_batches:
                   full += ["None."]
+              if review_deferred:
+                  full += ["Some review or repair work was deferred because the model output limit, API budget, or final verification prevented a complete pass. See BATCH-DETAILS.json, API-USAGE.json, and any *ERROR.txt files."]
               if qa_obj:
                   full += ["", "## Independent final QA", "", f"**Assessment:** {qa_obj.get('overall_assessment', '')}", "", f"**Recommendation:** {qa_obj.get('release_recommendation', '')}", "", "### Remaining risks"]
                   full += [f"- {x}" for x in qa_obj.get("remaining_risks", [])]
@@ -785,8 +868,17 @@ jobs:
               (REPORT / "INVENTORY.tsv").write_text("path\tstatus\tdetails\n" + "\n".join(f"{p}\t{s}\t{d}" for p,s,d in inventory) + "\n", encoding="utf-8")
               (REPORT / "NEW-FILES.txt").write_text("\n".join(sorted(new_files)) + ("\n" if new_files else ""), encoding="utf-8")
 
-              summary = f"{len(editable)} eligible files; {len(selected_batches)}/{len(batches)} batches; {len(modified_paths)} modified; {len(findings)} findings; {calls} API calls"
+              summary = f"{len(editable)} eligible files; {completed_batch_count}/{len(batches)} batches completed; {len(modified_paths)} modified; {len(findings)} findings; {calls}/{MAX_CALLS} API calls"
               save_api_usage()
+              (REPORT / "REVIEW-STATUS.json").write_text(json.dumps({
+                  "coverage_complete": coverage_complete,
+                  "review_deferred": review_deferred,
+                  "selected_batches": len(selected_batches),
+                  "completed_batches": completed_batch_count,
+                  "pending_batches": len(pending_batches),
+                  "api_calls": calls,
+                  "api_budget": MAX_CALLS
+              }, ensure_ascii=False, indent=2), encoding="utf-8")
               write_output("complete", coverage_complete)
               write_output("summary", summary)
               write_output("modified_files", len(modified_paths))
