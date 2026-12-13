@@ -1,4 +1,5 @@
-name: Dextool2 AI Repository Engineer (Android Native / Frida / ImGui)
+name: Dextool2 AI Repository Engineer (Resilient v3 - Architecture Recovery)
+run-name: Dextool2 AI Audit v3 · ${{ inputs.model || 'default model' }} · run ${{ github.run_number }}
 
 on:
   workflow_dispatch:
@@ -95,6 +96,7 @@ jobs:
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
+          echo "Dextool2 AI workflow revision: resilient-v3-architecture-recovery-2026-12-13"
           cat > "$RUNNER_TEMP/ai_repo_engineer.py" <<'PY'
           import os, sys, json, time, re, subprocess, difflib, hashlib
           from pathlib import Path
@@ -394,8 +396,20 @@ jobs:
                       completion_tokens += int(usage.get("completion_tokens", 0) or 0)
                       choice = (data.get("choices") or [{}])[0]
                       if choice.get("finish_reason") == "length":
+                          details = usage.get("completion_tokens_details") or {}
+                          reasoning_used = details.get("reasoning_tokens")
+                          completion_used = usage.get("completion_tokens")
+                          visible_used = None
+                          if isinstance(completion_used, (int, float)) and isinstance(reasoning_used, (int, float)):
+                              visible_used = max(0, completion_used - reasoning_used)
+                          actual_model = data.get("model", MODEL)
+                          native_reason = choice.get("native_finish_reason")
                           raise TruncatedResponse(
-                              f"Model response was truncated (finish_reason=length; max_tokens={max_tokens})"
+                              "Model response was truncated "
+                              f"(finish_reason=length; native_finish_reason={native_reason}; "
+                              f"model={actual_model}; max_tokens={max_tokens}; "
+                              f"completion_tokens={completion_used}; reasoning_tokens={reasoning_used}; "
+                              f"visible_tokens={visible_used})"
                           )
                       content = (choice.get("message") or {}).get("content", "")
                       if isinstance(content, list):
@@ -713,10 +727,57 @@ jobs:
                   f"READ-ONLY BUILD WORKFLOWS / BUILD SCRIPTS / LOCKED DEPENDENCY VERSIONS (analyze, never edit):\n{readonly_build_context}\n\n"
                   f"PROJECT PROFILE:\n{PROJECT_PROFILE}"
               )
-              architecture_obj = api_call([
-                  {"role": "system", "content": SYSTEM_MESSAGE},
-                  {"role": "user", "content": architecture_prompt}
-              ], "repository_architecture", ARCH_SCHEMA, max_tokens=4000)
+              # Architecture analysis is independently resilient: the previous implementation
+              # let a single truncated 4k-token response abort the entire repository audit.
+              architecture_obj = None
+              architecture_incomplete = False
+              # OpenRouter documents that max_tokens includes reasoning tokens on most providers.
+              # A reasoning-heavy model can therefore hit finish_reason=length before producing JSON.
+              # Use progressively smaller prompts and output ceilings, then fall back without aborting.
+              architecture_attempts = [
+                  (architecture_prompt, 2200),
+                  (architecture_prompt[:max(6000, len(architecture_prompt) // 2)], 1800),
+                  (architecture_prompt[:6000], 1400),
+              ]
+              architecture_error = None
+              for arch_prompt, arch_tokens in architecture_attempts:
+                  if calls >= max(1, MAX_CALLS - REVIEW_CALL_RESERVE):
+                      architecture_error = RuntimeError("Review budget reserve reached before architecture analysis completed")
+                      break
+                  try:
+                      architecture_obj = api_call([
+                          {"role": "system", "content": SYSTEM_MESSAGE},
+                          {"role": "user", "content": arch_prompt + "\n\nOUTPUT LIMIT: Be concise. Return a compact summary and at most 5 risk priorities and 5 cross-file risks."}
+                      ], "repository_architecture", ARCH_SCHEMA, max_tokens=arch_tokens)
+                      break
+                  except TruncatedResponse as exc:
+                      architecture_error = exc
+                      print(f"Architecture response truncated at {arch_tokens} tokens; retrying with a smaller prompt/output budget", file=sys.stderr)
+              if architecture_obj is None:
+                  # Continue the file-level audit with an explicitly unverified, conservative
+                  # architecture context. Never misreport the audit as fully complete.
+                  architecture_incomplete = True
+                  architecture_obj = {
+                      "architecture_summary": (
+                          "Architecture analysis could not be completed by the model because its structured response "
+                          "was repeatedly truncated or the request budget was reached. File-level review continued "
+                          "without claiming a verified architecture map. Treat build graph, lifecycle, JNI/JS contracts, "
+                          "and packaging assumptions as unverified until manually checked."
+                      ),
+                      "risk_priorities": [
+                          "Verify CMake/NDK configuration and supported Android ABIs/API levels.",
+                          "Verify JNI ownership, thread affinity, and native resource teardown.",
+                          "Verify GumScript/QuickJS lifecycle and native-to-JavaScript message contracts.",
+                          "Verify EGL/OpenGL ES context and Android lifecycle handling.",
+                          "Verify APK injection, alignment, signing, and generated CI artifacts."
+                      ],
+                      "cross_file_risks": [
+                          "Cross-file architecture contracts were not validated by the architecture model pass.",
+                          "Do not treat this fallback as evidence that the build or runtime pipeline is correct."
+                      ]
+                  }
+                  review_deferred = True
+                  print(f"Architecture analysis incomplete; continuing conservatively: {architecture_error}", file=sys.stderr)
               architecture = json.dumps(architecture_obj, ensure_ascii=False, indent=2)
               (REPORT / "ARCHITECTURE.json").write_text(architecture, encoding="utf-8")
 
@@ -791,7 +852,7 @@ jobs:
               check = run_git(["diff", "--check"])
               (REPORT / "PATCH-CHECK.txt").write_text((check.stdout + check.stderr) or ("PASS\n" if check.returncode == 0 else "FAIL\n"), encoding="utf-8")
               # Complete coverage means every eligible batch received both passes, final QA, and a clean patch check.
-              coverage_complete = len(pending_batches) == 0 and check.returncode == 0 and not review_deferred and qa_obj is not None
+              coverage_complete = len(pending_batches) == 0 and check.returncode == 0 and not review_deferred and qa_obj is not None and not architecture_incomplete
               modified_paths = sorted(originals.keys())
               patch_index = []
               for idx, rel in enumerate(modified_paths, start=1):
@@ -814,7 +875,7 @@ jobs:
               arch_summary = architecture_obj.get("architecture_summary", "")
               full = []
               effort_label = "max" if MODEL == "meta/muse-wonder" else ("xhigh" if MODEL == "meta/muse-spark-open" else "model default (free tier)")
-              full += ["# Full Repository Audit", "", f"- Repository: `{REPO}`", f"- Model: `{MODEL}`", f"- Reasoning effort: `{effort_label}`", f"- Generated: `{datetime.now(timezone.utc).isoformat()}`", f"- API requests attempted: **{calls}/{MAX_CALLS}**", f"- Tokens (reported by provider): **{prompt_tokens:,} prompt / {completion_tokens:,} completion**", f"- Tracked files inventoried: **{len(inventory)}**", f"- Eligible text files: **{len(editable)}**", f"- Batches completed: **{completed_batch_count}/{len(batches)}**", f"- Modified files: **{len(modified_paths)}**", f"- Findings recorded: **{len(findings)}**", f"- Coverage complete: **{'YES' if coverage_complete else 'NO — one or more review/verification stages were incomplete'}**", "", "## Architecture overview", "", arch_summary, "", "## Main risk priorities", ""]
+              full += ["# Full Repository Audit", "", f"- Architecture analysis: **{'INCOMPLETE — conservative fallback used' if architecture_incomplete else 'COMPLETE'}**", f"- Repository: `{REPO}`", f"- Model: `{MODEL}`", f"- Reasoning effort: `{effort_label}`", f"- Generated: `{datetime.now(timezone.utc).isoformat()}`", f"- API requests attempted: **{calls}/{MAX_CALLS}**", f"- Tokens (reported by provider): **{prompt_tokens:,} prompt / {completion_tokens:,} completion**", f"- Tracked files inventoried: **{len(inventory)}**", f"- Eligible text files: **{len(editable)}**", f"- Batches completed: **{completed_batch_count}/{len(batches)}**", f"- Modified files: **{len(modified_paths)}**", f"- Findings recorded: **{len(findings)}**", f"- Coverage complete: **{'YES' if coverage_complete else 'NO — one or more review/verification stages were incomplete'}**", "", "## Architecture overview", "", arch_summary, "", "## Main risk priorities", ""]
               full += [f"- {x}" for x in architecture_obj.get("risk_priorities", [])]
               full += ["", "## Cross-file risks", ""]
               full += [f"- {x}" for x in architecture_obj.get("cross_file_risks", [])]
@@ -872,6 +933,8 @@ jobs:
               save_api_usage()
               (REPORT / "REVIEW-STATUS.json").write_text(json.dumps({
                   "coverage_complete": coverage_complete,
+                  "architecture_incomplete": architecture_incomplete,
+                  "architecture_attempts_configured": len(architecture_attempts),
                   "review_deferred": review_deferred,
                   "selected_batches": len(selected_batches),
                   "completed_batches": completed_batch_count,
@@ -884,6 +947,8 @@ jobs:
               write_output("modified_files", len(modified_paths))
               write_output("findings", len(findings))
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write("\n### Workflow revision\n\n`resilient-v3-architecture-recovery-2026-12-13`\n")
+                  f.write(f"\n### Architecture analysis\n\nStatus: **{'complete' if not architecture_incomplete else 'fallback / incomplete'}**\n")
                   f.write(f"\n### AI audit result\n\n{summary}\n\nCoverage complete: **{coverage_complete}**\n")
               if not coverage_complete:
                   print("WARNING: audit coverage is incomplete; no PR will be created.")
