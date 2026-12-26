@@ -105,12 +105,18 @@ jobs:
           pick_bt(){ for v in 36.0.0 35.0.0 34.0.0; do [ -d "$ANDROID_HOME/build-tools/$v" ] && { echo "$ANDROID_HOME/build-tools/$v"; return; }; done; ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1; }
           pick_pj(){ for v in 34 35 36; do [ -f "$ANDROID_HOME/platforms/android-$v/android.jar" ] && { echo "$ANDROID_HOME/platforms/android-$v/android.jar"; return; }; done; ls -d "$ANDROID_HOME"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1; }
           BT=$(pick_bt); PJ=$(pick_pj); BT="${BT%/}"
+          LAMBDA_STUBS="$BT/core-lambda-stubs.jar"
           [ -n "$BT" ] && [ -n "$PJ" ] || { echo "::error::no Android build-tools/platform found under \$ANDROID_HOME ($ANDROID_HOME)"; exit 1; }
-          echo "BT=$BT PJ=$PJ"
+          [ -f "$LAMBDA_STUBS" ] || { echo "::error::missing Android lambda compiler stubs: $LAMBDA_STUBS"; exit 1; }
+          echo "BT=$BT PJ=$PJ LAMBDA_STUBS=$LAMBDA_STUBS"
           mkdir -p build/apk/obj build/apk/lib/arm64-v8a build/apk/lib/armeabi-v7a
           "$BT/aapt2" link --manifest testapp/AndroidManifest.xml -I "$PJ" \
             --min-sdk-version 26 --target-sdk-version 34 -o build/apk/base.apk
-          javac -g -nowarn -source 8 -target 8 -bootclasspath "$PJ" -d build/apk/obj \
+          # android.jar omits the LambdaMetafactory compiler stubs. Keep the SDK jar as
+          # bootclasspath and add core-lambda-stubs.jar as the normal classpath, matching
+          # Android's command-line/Gradle compilation setup. D8 below desugars the lambdas.
+          javac -g -nowarn -source 8 -target 8 -bootclasspath "$PJ" \
+            -classpath "$LAMBDA_STUBS" -d build/apk/obj \
             testapp/src/com/example/tooltest/*.java
           "$BT/d8" --release --min-api 26 --lib "$PJ" --output build/apk $(find build/apk/obj -name '*.class')
           (cd build/apk && zip -j base.apk classes.dex)
