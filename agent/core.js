@@ -1,370 +1,385 @@
+// Command dispatcher and class-browser operations. The native UI is only a controller:
+// every Java interaction happens here.
 import Java from 'frida-java-bridge';
+import {
+  diag, emit, toast, scriptLog, errStr, safeStr, clip, retainObj, getObj, releaseHandles,
+  dec, defRet, isPrim, onMain
+} from './util.js';
+import { useClass, choose, members, findMethod, resolveOv, fieldRef, readField, setField } from './reflect.js';
+import * as hooks from './hooks.js';
 import * as features from './features.js';
 
-const handles = new Map(); let nextH = 1;
-const state = new Map();
-const fieldState = new Map();
-let appCtx = null, MainRunner = null; const mainQ = [];
+let appCtx = null;
+export function init(ctx) { appCtx = ctx; }
 
-function D(m){ try{ send({t:'diag',msg:'core: '+m}); }catch(e){} }
-function retain(o){ const h=nextH++; handles.set(h, Java.retain(o)); return h; }
-function safeStr(o){ try{ return ''+o; }catch(e){ return '<obj>'; } }
-function fastStr(v){
-  if(v===null||v===undefined) return ''+v;
-  const t=typeof v;
-  if(t==='number'||t==='boolean'||t==='string') return ''+v;
-  if(v.$className) return '<'+v.$className+'>';
-  return '<obj>';
+// ------------------------------------------------------------- class search
+const ENUM_SLICE_MS = 40;
+const ENUM_SCAN_MAX = 40000;
+let enumJob = null;
+
+function appLoader() {
+  try { return appCtx.getClassLoader(); } catch (e) { return null; }
 }
-function key(c,n,ov){ return c+'::'+n+'#'+ov; }
-function isPrim(t){ return ['int','long','short','byte','float','double','boolean','char'].indexOf(t)>=0; }
-function coerce(t,v){
-  if(t==='boolean') return v===true||v==='true';
-  if(t==='char') return (''+v).charCodeAt(0)||0;
-  if(t==='long'||t==='int'||t==='short'||t==='byte') return parseInt(v)||0;
-  if(t==='float'||t==='double') return parseFloat(v)||0;
-  return v;
-}
-function dec(enc,t,orig){
-  if(!enc) return orig;
-  switch(enc.k){
-    case 'skip': return orig;
-    case 'null': return null;
-    case 'str': return ''+enc.v;
-    case 'prim': return coerce(t,enc.v);
-    case 'obj': { const o=handles.get(enc.h); return o===undefined?null:o; }
-    default: return orig;
+
+function classObj(name, loaders) {
+  const C = Java.use('java.lang.Class');
+  for (const l of loaders) {
+    try { return C.forName(name, false, l); } catch (e) { /* next loader */ }
   }
+  return null;
 }
-function defRet(t){ if(t==='void') return undefined; if(t==='boolean') return false; if(isPrim(t)) return 0; return null; }
-function onMain(fn){
-  mainQ.push(fn);
-  if(!MainRunner){
-    MainRunner = Java.registerClass({
-      name:'re.tool.CoreMain'+Date.now(),
-      implements:[Java.use('java.lang.Runnable')],
-      methods:{ run(){ while(mainQ.length){ const f=mainQ.shift(); try{ f(); }catch(e){ D('main err '+e); } } } }
-    });
-  }
-  Java.use('android.os.Handler').$new(Java.use('android.os.Looper').getMainLooper()).post(MainRunner.$new());
-}
-function stack(){
-  try{
-    const st=Java.use('java.lang.Thread').currentThread().getStackTrace();
-    const out=[];
-    for(let i=3;i<st.length&&out.length<8;i++){
-      const f=st[i]; const c=f.getClassName();
-      if(c.startsWith('re.tool.')||c.startsWith('java.lang.Thread')) continue;
-      out.push({c:c,s:''+f});
+
+function lc(s) { return String(s).toLowerCase(); }
+
+// mode 1: methods (sub 0 name / 1 return type / 2 parameter type), mode 2: fields (sub 0 name / 1 type)
+function classMatches(c, f, mode, sub) {
+  if (mode === 1) {
+    const ms = c.getDeclaredMethods();
+    for (let i = 0; i < ms.length; i++) {
+      const m = ms[i];
+      if (sub === 0) { if (lc(m.getName()).indexOf(f) >= 0) return true; }
+      else if (sub === 1) { if (lc(m.getReturnType().getName()).indexOf(f) >= 0) return true; }
+      else {
+        const ps = m.getParameterTypes();
+        for (let j = 0; j < ps.length; j++) if (lc(ps[j].getName()).indexOf(f) >= 0) return true;
+      }
     }
-    return out;
-  }catch(e){ return []; }
-}
-function logCall(st,args,ret,phase){
-  try{
-    const ch = st.track ? 'track' : 'record';
-    const id = st.track ? st.trackId : key(st.cls,st.name,st.ov);
-    const fmt = (ch==='record')?fastStr:safeStr;
-    const a=args.map(fmt).join(', ');
-    const text = phase==='exit' ? st.cls+'.'+st.name+'('+a+') -> '+fmt(ret) : st.cls+'.'+st.name+'('+a+')';
-    send({t:'log',ch:ch,id:id,cls:st.cls,name:st.name,text:text,stack:(ch==='track')?stack():[]});
-  }catch(e){}
-}
-function ensure(st){
-  if(st.installed) return;
-  const ovf=st.klass[st.name].overloads[st.ov];
-  ovf.implementation=function(...args){
-    let a=args;
-    if(st.patch&&st.patch.enabled&&!st.patch.isField)
-      a=args.map((v,i)=>dec(st.patch.args[i],st.types[i],v));
-    const tracing=(st.track&&st.trackOn)||st.record;
-    if(st.track&&st.trackOn) logCall(st,a,null,'enter');
-    let r;
-    if(st.hook&&st.hook.enabled){
-      if(st.hook.mode==='noop') r=defRet(st.ret);
-      else if(st.hook.fn) r=st.hook.fn.call(this,a,()=>ovf.apply(this,a));
-      else r=ovf.apply(this,a);
-    } else r=ovf.apply(this,a);
-    if(st.patch&&st.patch.enabled&&!st.patch.isField&&st.patch.ret&&st.patch.ret.k!=='skip')
-      r=dec(st.patch.ret,st.ret,r);
-    if(tracing) logCall(st,a,r,'exit');
-    return r;
-  };
-  st.installed=true;
-}
-function maybeRemove(st){
-  if(st.patch||st.hook||(st.track&&st.trackOn)||st.record) return;
-  try{ st.klass[st.name].overloads[st.ov].implementation=null; }catch(e){}
-  state.delete(st.key);
-}
-function resolveOv(klass,name,ov,nargs){
-  const ovs=klass[name].overloads;
-  if(ov>=0&&ovs[ov]) return ov;
-  for(let i=0;i<ovs.length;i++) if(ovs[i].argumentTypes.length===nargs) return i;
-  return 0;
-}
-function getSt(cls,name,ov){
-  const k=key(cls,name,ov);
-  let st=state.get(k);
-  if(!st){
-    const klass=Java.use(cls);
-    const ovf=klass[name].overloads[ov];
-    st={key:k,cls:cls,name:name,ov:ov,klass:klass,ret:ovf.returnType.className,
-        types:ovf.argumentTypes.map(t=>t.className),installed:false};
-    state.set(k,st);
+    return false;
   }
-  return st;
-}
-function isStaticMember(cls,name,isMethod,ovf){
-  try{
-    const Mod=Java.use('java.lang.reflect.Modifier');
-    const k=Java.use(cls);
-    if(!isMethod) return Mod.isStatic(k.class.getDeclaredField(name).getModifiers());
-    const ms=k.class.getDeclaredMethods();
-    for(let i=0;i<ms.length;i++){
-      const m=ms[i]; if(m.getName()!==name) continue;
-      const ps=m.getParameterTypes();
-      if(ovf&&ps.length!==ovf.argumentTypes.length) continue;
-      let ok=true;
-      if(ovf) for(let j=0;j<ps.length;j++) if(ps[j].getName()!==ovf.argumentTypes[j].className){ok=false;break;}
-      if(ok) return Mod.isStatic(m.getModifiers());
-    }
-  }catch(e){}
+  const fl = c.getDeclaredFields();
+  for (let i = 0; i < fl.length; i++) {
+    const s = sub === 0 ? fl[i].getName() : fl[i].getType().getName();
+    if (lc(s).indexOf(f) >= 0) return true;
+  }
   return false;
 }
-function setField(cls,name,h,type,val){
-  const k=Java.use(cls);
-  const v=isPrim(type)?coerce(type,val):(type==='java.lang.String'?''+val:val);
-  if(h){ Java.cast(handles.get(h),k)[name].value=v; return; }
-  if(!isStaticMember(cls,name,false,null)) throw new Error('instance field: open an instance first');
-  k[name].value=v;
-}
-function readField(cls,name,h){
-  const k=Java.use(cls);
-  if(h) return safeStr(Java.cast(handles.get(h),k)[name].value);
-  if(!isStaticMember(cls,name,false,null)) return '(needs instance)';
-  return safeStr(k[name].value);
-}
-function classInfo(cls,h){
-  const klass=Java.use(cls);
-  const Mod=Java.use('java.lang.reflect.Modifier');
-  const methods=[],fields=[],ctors=[];
-  const ms=klass.class.getDeclaredMethods();
-  for(let i=0;i<ms.length;i++){
-    const m=ms[i]; const n=m.getName();
-    const ps=m.getParameterTypes(); const p=[];
-    for(let j=0;j<ps.length;j++) p.push(ps[j].getName());
-    const mods=m.getModifiers();
-    let ov=-1;
-    try{
-      const ovs=klass[n].overloads;
-      for(let o=0;o<ovs.length;o++){
-        const at=ovs[o].argumentTypes.map(t=>t.className);
-        if(at.length===p.length&&at.every((t,x)=>t===p[x])){ ov=o; break; }
-      }
-    }catch(e){}
-    methods.push({n:n,mods:Mod.toString(mods),ret:m.getReturnType().getName(),p:p,st:Mod.isStatic(mods),ov:ov});
+
+function doEnum(m) {
+  if (enumJob !== null) enumJob.cancel(false);
+  const f = lc(m.filter || '');
+  const mode = m.mode | 0, sub = m.sub | 0, ctx = m.ctx;
+  const names = Java.enumerateLoadedClassesSync()
+    .filter(n => n.charAt(0) !== '[' && !n.startsWith('re.tool.'))
+    .sort();
+  if (mode === 0) {
+    const out = [];
+    for (const n of names) {
+      if (out.length >= 500) break;
+      if (f === '' || lc(n).indexOf(f) >= 0) out.push(n);
+    }
+    emit({ t: 'classes', ctx, items: out, truncated: out.length >= 500 });
+    return;
   }
-  const fs=klass.class.getDeclaredFields();
-  const inst=h?Java.cast(handles.get(h),klass):null;
-  for(let i=0;i<fs.length;i++){
-    const f=fs[i]; const mods=f.getModifiers(); const st=Mod.isStatic(mods);
-    let v='';
-    try{ v = st?safeStr(klass[f.getName()].value):(inst?safeStr(inst[f.getName()].value):''); }catch(e){}
-    fields.push({n:f.getName(),mods:Mod.toString(mods),t:f.getType().getName(),st:st,v:v});
-  }
-  const cs=klass.class.getDeclaredConstructors();
-  for(let i=0;i<cs.length;i++){
-    const ps=cs[i].getParameterTypes(); const p=[];
-    for(let j=0;j<ps.length;j++) p.push(ps[j].getName());
-    ctors.push(p);
-  }
-  return {methods:methods,fields:fields,ctors:ctors};
-}
-function enumerate(filter,mode,sub){
-  const f=(filter||'').toLowerCase();
-  const names=Java.enumerateLoadedClassesSync();
-  const out=[];
-  if(mode===0){ for(const n of names){ if(out.length>=500) break; if(!f||n.toLowerCase().indexOf(f)>=0) out.push(n); } return out; }
-  let scanned=0;
-  for(const n of names){
-    if(out.length>=300||scanned>=20000) break;
-    if(n.startsWith('[')||n.startsWith('re.tool.')) continue;
-    scanned++;
-    try{
-      const k=Java.use(n);
-      if(mode===1){
-        const ms=k.class.getDeclaredMethods();
-        for(let i=0;i<ms.length;i++){
-          const m=ms[i]; let hit=false;
-          if(sub===0) hit=m.getName().toLowerCase().indexOf(f)>=0;
-          else if(sub===1) hit=m.getReturnType().getName().toLowerCase().indexOf(f)>=0;
-          else { const ps=m.getParameterTypes(); for(let j=0;j<ps.length;j++) if(ps[j].getName().toLowerCase().indexOf(f)>=0) hit=true; }
-          if(hit&&f){ out.push(n); break; }
+  if (f === '') { toast('enter a filter first'); emit({ t: 'classes', ctx, items: [], truncated: false }); return; }
+
+  // Member search reflects over every loaded class. Run it in slices so the JS
+  // runtime lock is released regularly - touch events of the host app are
+  // dispatched through JS too and would freeze otherwise.
+  const loaders = [];
+  const al = appLoader();
+  if (al !== null) loaders.push(al);
+  try { for (const l of Java.enumerateClassLoadersSync()) loaders.push(l); } catch (e) { /* ignore */ }
+
+  const out = [];
+  let i = 0, scanned = 0, lastProgress = Date.now();
+  const job = { done: false };
+  const finish = (reply, truncated) => {
+    if (job.done) return;
+    job.done = true;
+    if (enumJob === job) enumJob = null;
+    if (reply) emit({ t: 'classes', ctx, items: out, truncated });
+  };
+  job.cancel = reply => finish(reply, true);
+  enumJob = job;
+
+  const step = () => {
+    if (job.done) return;
+    const t0 = Date.now();
+    try {
+      Java.performNow(() => {
+        while (i < names.length && Date.now() - t0 < ENUM_SLICE_MS) {
+          if (out.length >= 300 || scanned >= ENUM_SCAN_MAX) { i = names.length; break; }
+          const n = names[i++];
+          scanned++;
+          try {
+            const c = classObj(n, loaders);
+            if (c !== null && classMatches(c, f, mode, sub)) out.push(n);
+          } catch (e) { /* unresolvable class */ }
         }
-      } else {
-        const fl=k.class.getDeclaredFields();
-        for(let i=0;i<fl.length;i++){
-          const s=(sub===0?fl[i].getName():fl[i].getType().getName()).toLowerCase();
-          if(f&&s.indexOf(f)>=0){ out.push(n); break; }
-        }
-      }
-    }catch(e){}
-  }
-  return out;
-}
-function doCall(m){
-  const kk=key(m.cls,m.name,m.ov);
-  const reply=(ok,text)=>send({t:'callResult',ctx:m.ctx,key:kk,ok:ok,text:text,cls:m.cls});
-  try{
-    const klass=Java.use(m.cls);
-    const ovi=resolveOv(klass,m.name,m.ov,m.args.length);
-    const ovf=klass[m.name].overloads[ovi];
-    const args=m.args.map((e,i)=>dec(e,ovf.argumentTypes[i].className,null));
-    const stat=isStaticMember(m.cls,m.name,true,ovf);
-    D('call '+m.cls+'.'+m.name+' ov='+ovi+' static='+stat+' h='+m.h);
-    const run=(recv)=>onMain(()=>{
-      try{ reply(true,safeStr(ovf.apply(recv,args))); }
-      catch(e){ reply(false,''+e); }
-    });
-    if(m.h){ run(Java.cast(handles.get(m.h),klass)); return; }
-    if(stat){ run(klass); return; }
-    let found=null;
-    Java.choose(m.cls,{
-      onMatch(o){ if(!found) found=o; },
-      onComplete(){
-        if(found){ D('call auto-instance '+m.cls); run(Java.retain(Java.cast(found,klass))); }
-        else reply(false,'no live instance of '+m.cls+' - use Instances > Find/Create');
-      }
-    });
-  }catch(e){ reply(false,''+e); }
-}
-function doCreate(m){
-  try{
-    const klass=Java.use(m.cls);
-    const news=klass.$new;
-    let ctor=null,args=[];
-    if(m.sel>=0&&news.overloads&&news.overloads[m.sel]){
-      ctor=news.overloads[m.sel];
-      args=m.args.map((e,i)=>dec(e,ctor.argumentTypes[i].className,null));
-    } else {
-      let bn=1e9;
-      if(news.overloads) for(const o of news.overloads) if(o.argumentTypes.length<bn){bn=o.argumentTypes.length;ctor=o;}
-      if(ctor) args=ctor.argumentTypes.map(t=>{
-        const c=t.className;
-        if(c==='boolean') return false;
-        if(isPrim(c)) return 0;
-        if(c==='java.lang.String') return '';
-        return null;
       });
+    } catch (e) {
+      toast('search: ' + errStr(e));
+      finish(true, true);
+      return;
     }
-    onMain(()=>{
-      try{
-        const obj=ctor?ctor.apply(klass,args):klass.$new();
-        const h=retain(obj);
-        send({t:'created',ctx:m.ctx,h:h,label:safeStr(obj),cls:m.cls});
-      }catch(e){ send({t:'toast',msg:'create failed: '+e}); }
-    });
-  }catch(e){ send({t:'toast',msg:'create: '+e}); }
+    if (i >= names.length) { finish(true, out.length >= 300 || scanned >= ENUM_SCAN_MAX); return; }
+    if (Date.now() - lastProgress > 400) {
+      lastProgress = Date.now();
+      emit({ t: 'progress', ctx, pct: Math.floor(100 * i / names.length), hits: out.length });
+    }
+    setTimeout(step, 0);
+  };
+  setTimeout(step, 0);
 }
-function dispatch(m){
-  const t=m.t;
-  try{
-    if(t==='enum') send({t:'classes',ctx:m.ctx,items:enumerate(m.filter,m.mode,m.sub)});
-    else if(t==='info'){ const i=classInfo(m.cls,m.h); i.t='info'; i.ctx=m.ctx; i.cls=m.cls; send(i); }
-    else if(t==='call') doCall(m);
-    else if(t==='create') doCreate(m);
-    else if(t==='patch'){
-      const r=m.rec;
-      if(r.isField){
-        const fk=r.cls+'::'+r.member;
-        let fs=fieldState.get(fk)||{};
-        if(fs.lockTimer){ clearInterval(fs.lockTimer); fs.lockTimer=null; }
-        if(r.enabled){
-          onMain(()=>{ try{ setField(r.cls,r.member,0,r.type,r.ret.v); send({t:'toast',msg:'field patch applied'}); }
-                       catch(e){ send({t:'toast',msg:''+e}); } });
-          if(r.lock) fs.lockTimer=setInterval(()=>{ onMain(()=>{ try{ setField(r.cls,r.member,0,r.type,r.ret.v); }catch(e){} }); },1000);
-        }
-        fs.patch=r; fieldState.set(fk,fs);
-      } else {
-        const klass=Java.use(r.cls);
-        const ovi=resolveOv(klass,r.member,r.ov,(r.args||[]).length);
-        const st=getSt(r.cls,r.member,ovi);
-        st.patch=r.enabled?r:null; ensure(st);
-        send({t:'toast',msg:'patch '+(r.enabled?'applied':'disabled')});
+
+// -------------------------------------------------------------- class info
+function doInfo(m) {
+  const info = members(m.cls);
+  const k = useClass(m.cls);
+  const inst = m.h ? Java.cast(getObj(m.h), k) : null;
+  const fields = info.fields.map(f => {
+    let v = '';
+    try {
+      if (inst !== null) v = safeStr(fieldRef(inst, f.n).value, 256);
+      else if (f.st) v = safeStr(fieldRef(k, f.n).value, 256);
+    } catch (e) { v = ''; }
+    return { n: f.n, mods: f.mods, t: f.t, st: f.st, v };
+  });
+  let mods = '', sup = '';
+  try { mods = String(Java.use('java.lang.reflect.Modifier').toString(k.class.getModifiers())); } catch (e) { /* ignore */ }
+  try { const s = k.class.getSuperclass(); sup = s === null ? '' : String(s.getName()); } catch (e) { /* ignore */ }
+  emit({ t: 'info', ctx: m.ctx, cls: m.cls, mods, sup, methods: info.methods, fields, ctors: info.ctors });
+}
+
+// -------------------------------------------------------------- instances
+function doInst(m) {
+  const items = [];
+  choose(m.cls, {
+    onMatch(o) {
+      items.push({ h: retainObj(o), s: safeStr(o, 120) });
+      if (items.length >= 200) return 'stop';
+      return undefined;
+    },
+    onComplete() { /* reply below, choose() is synchronous */ }
+  });
+  emit({ t: 'inst', ctx: m.ctx, items });
+}
+
+function findInstance(cls) {
+  let found = null;
+  choose(cls, {
+    onMatch(o) { found = Java.retain(o); return 'stop'; },
+    onComplete() { /* synchronous */ }
+  });
+  return found;
+}
+
+// -------------------------------------------------------------------- call
+function doCall(m) {
+  const ctx = m.ctx, key = m.key;
+  const reply = (ok, text) => emit({ t: 'callResult', ctx, key, ok, text: clip(text, 8000), cls: m.cls });
+  const k = useClass(m.cls);
+  const args0 = m.args || [];
+  const ovi = resolveOv(k, m.name, m.ov, args0.length);
+  const ovf = k[m.name].overloads[ovi];
+  const info = findMethod(m.cls, m.name, ovi);
+  const stat = info !== null && info.st;
+  const types = ovf.argumentTypes.map(t => t.className);
+  const args = args0.map((e, i) => dec(e, types[i], undefined, true));
+  // run on the main thread: view / UI methods insist on it
+  onMain(() => {
+    try {
+      let recv;
+      if (stat) recv = k;
+      else if (m.h) recv = Java.cast(getObj(m.h), k);
+      else {
+        recv = findInstance(m.cls);
+        if (recv === null) throw new Error('no live instance of ' + m.cls + ' - open an instance first');
       }
+      const r = ovf.apply(recv, args);
+      reply(true, ovf.returnType.className === 'void' ? '(void)' : safeStr(r, 8000));
+    } catch (e) {
+      reply(false, errStr(e));
     }
-    else if(t==='patchDel'){
-      for(const [k,st] of state) if(st.patch&&st.patch.id===m.id){ st.patch=null; maybeRemove(st); }
-      const fs=fieldState.get(m.id); if(fs&&fs.lockTimer) clearInterval(fs.lockTimer);
-      fieldState.delete(m.id);
+  });
+}
+
+// ------------------------------------------------------------------ create
+function defaultFor(type) {
+  if (type === 'java.lang.String') return '';
+  return isPrim(type) ? defRet(type) : null;
+}
+
+function doCreate(m) {
+  const ctx = m.ctx;
+  const k = useClass(m.cls);
+  const ovs = k.$new.overloads;
+  let ovf, args;
+  if (m.defaults) {
+    ovf = ovs.slice().sort((a, b) => a.argumentTypes.length - b.argumentTypes.length)[0];
+    if (ovf === undefined) throw new Error('no constructor');
+    args = ovf.argumentTypes.map(t => defaultFor(t.className));
+  } else {
+    ovf = ovs[m.sel];
+    if (ovf === undefined) throw new Error('constructor is not addressable (overload index ' + m.sel + ')');
+    const a0 = m.args || [];
+    args = ovf.argumentTypes.map((t, i) => dec(a0[i], t.className, undefined, true));
+  }
+  onMain(() => {
+    try {
+      const obj = ovf.apply(k, args);
+      emit({ t: 'created', ctx, ok: true, h: retainObj(obj), cls: m.cls, label: safeStr(obj, 120) });
+    } catch (e) {
+      emit({ t: 'created', ctx, ok: false, error: errStr(e) });
+      toast('create: ' + errStr(e));
     }
-    else if(t==='hook'){
-      const r=m.rec;
-      if(r.mode==='smali'){ send({t:'toast',msg:'smali mode ships in phase 2'}); return; }
-      const klass=Java.use(r.cls);
-      const ovi=resolveOv(klass,r.name,r.ov,(r.params||[]).length);
-      const st=getSt(r.cls,r.name,ovi);
-      if(r.mode==='java'){
-        try{ r.fn=new Function('a','orig',r.code); }
-        catch(e){ send({t:'toast',msg:'hook compile error: '+e}); return; }
+  });
+}
+
+// ------------------------------------------------------------------ fields
+function doFieldGet(m) {
+  let ok = true, val;
+  try { val = readField(m.cls, m.name, m.h || 0); } catch (e) { ok = false; val = errStr(e); }
+  emit({ t: 'fieldVal', ctx: m.ctx, ok, val });
+}
+
+function doFieldSet(m) {
+  onMain(() => {
+    try { setField(m.cls, m.name, m.h || 0, m.type, m.val); toast('set ' + m.name); } catch (e) { toast('set ' + m.name + ': ' + errStr(e)); }
+  });
+}
+
+// Field patch (lock) and field tracking use timers; one entry per static field.
+const fieldState = new Map();   // "cls::member" -> { patchId, lock, track }
+
+function fieldEntry(cls, member) {
+  const key = cls + '::' + member;
+  let fs = fieldState.get(key);
+  if (fs === undefined) { fs = { patchId: null, lock: null, track: null, trackId: null }; fieldState.set(key, fs); }
+  return fs;
+}
+function fieldGone(fs, cls, member) {
+  if (fs.lock === null && fs.track === null) fieldState.delete(cls + '::' + member);
+}
+
+function patchField(m) {
+  const fs = fieldEntry(m.cls, m.member);
+  if (fs.lock !== null) { clearInterval(fs.lock); fs.lock = null; }
+  fs.patchId = m.enabled ? m.id : null;
+  if (m.enabled) {
+    const apply = () => onMain(() => {
+      try { setField(m.cls, m.member, 0, m.type, m.value); } catch (e) {
+        if (fs.lock !== null) { clearInterval(fs.lock); fs.lock = null; }
+        toast('field patch ' + m.member + ': ' + errStr(e));
       }
-      st.hook=r.enabled?r:null; ensure(st);
-      send({t:'toast',msg:'hook '+(r.enabled?'applied':'disabled')});
-    }
-    else if(t==='hookDel'){ for(const [k,st] of state) if(st.hook&&st.hook.id===m.id){ st.hook=null; maybeRemove(st); } }
-    else if(t==='track'){
-      if(m.isField){
-        const fk=m.cls+'::'+m.member;
-        let fs=fieldState.get(fk)||{};
-        if(fs.watchTimer){ clearInterval(fs.watchTimer); fs.watchTimer=null; }
-        if(m.on){
-          fs.last=readField(m.cls,m.member,0);
-          fs.watchTimer=setInterval(()=>{
-            const v=readField(m.cls,m.member,0);
-            if(v!==fs.last){ send({t:'log',ch:'track',id:m.id,cls:m.cls,name:m.member,
-              text:m.cls+'.'+m.member+': '+fs.last+' -> '+v,stack:[]}); fs.last=v; }
-          },1000);
-        }
-        fieldState.set(fk,fs);
-      } else {
-        const klass=Java.use(m.cls);
-        const ovi=resolveOv(klass,m.member,m.ov,0);
-        const st=getSt(m.cls,m.member,ovi);
-        st.track=m.on; st.trackOn=m.on; st.trackId=m.id;
-        if(m.on) ensure(st); else maybeRemove(st);
+    });
+    apply();
+    if (m.lock) fs.lock = setInterval(apply, 1000);
+  }
+  fieldGone(fs, m.cls, m.member);
+}
+
+function trackField(m) {
+  const fs = fieldEntry(m.cls, m.member);
+  if (fs.track !== null) { clearInterval(fs.track); fs.track = null; }
+  fs.trackId = m.on ? m.id : null;
+  if (m.on) {
+    let last, errors = 0;
+    const poll = () => {
+      try {
+        Java.performNow(() => {
+          const v = readField(m.cls, m.member, 0);
+          if (v !== last) {
+            last = v;
+            emit({ t: 'log', ch: 'track', id: m.id, cls: m.cls, name: m.member, text: m.cls + '.' + m.member + ' = ' + v, stack: [] });
+          }
+        });
+        errors = 0;
+      } catch (e) {
+        if (++errors >= 3) { clearInterval(fs.track); fs.track = null; toast('track stopped: ' + errStr(e)); }
       }
-    }
-    else if(t==='trackDel'){
-      for(const [k,st] of state) if(st.trackId===m.id){ st.track=false; st.trackOn=false; maybeRemove(st); }
-      const fs=fieldState.get(m.cls+'::'+m.member);
-      if(fs&&fs.watchTimer){ clearInterval(fs.watchTimer); fs.watchTimer=null; }
-    }
-    else if(t==='inst'){
-      const items=[];
-      Java.choose(m.cls,{
-        onMatch(o){ if(items.length<200) items.push({h:retain(o),s:safeStr(o)}); },
-        onComplete(){ send({t:'inst',ctx:m.ctx,items:items}); }
-      });
-    }
-    else if(t==='fieldSet'){
-      onMain(()=>{ try{ setField(m.cls,m.name,m.h,m.type,m.val); send({t:'toast',msg:'field set'}); }
-                   catch(e){ send({t:'toast',msg:''+e}); } });
-    }
-    else if(t==='fieldGet'){
-      onMain(()=>{ let v; try{ v=readField(m.cls,m.name,m.h); }catch(e){ v=''+e; }
-                   send({t:'fieldVal',ctx:m.ctx,val:v}); });
-    }
-    else if(t==='eval'){ try{ const r=(0,eval)(m.code); if(r!==undefined) console.log(''+r); }catch(e){ console.log('ERROR '+e); } }
-    else if(t==='dump') features.dumpDex();
-    else if(t==='record') features.record(m.on,m.scope,state,getSt,ensure,maybeRemove);
-    else if(t==='monitor') features.monitor(m.on);
-    else if(t==='settings') features.setPublish(m.publish);
-  }catch(e){
-    D('dispatch['+t+'] '+e);
-    send({t:'toast',msg:t+': '+e});
-    if(t==='call') send({t:'callResult',ctx:m.ctx,key:key(m.cls,m.name,m.ov),ok:false,text:''+e,cls:m.cls});
+    };
+    poll();
+    fs.track = setInterval(poll, 1000);
+  }
+  fieldGone(fs, m.cls, m.member);
+}
+
+// ------------------------------------------------------- patch / hook / track
+function doPatch(m) { if (m.isField) patchField(m); else hooks.setPatch(m); }
+function doPatchDel(m) {
+  hooks.delPatch(m.id);
+  const fs = fieldState.get(m.id);                       // field patch ids are "cls::member"
+  if (fs !== undefined && fs.patchId === m.id) {
+    if (fs.lock !== null) { clearInterval(fs.lock); fs.lock = null; }
+    fs.patchId = null;
+    fieldState.delete(m.id);
   }
 }
-function init(ctx){ appCtx=ctx; }
-export { init, dispatch, handles, getSt, ensure, maybeRemove };
+function doTrack(m) { if (m.isField) trackField(m); else hooks.setTrack(m); }
+function doTrackDel(m) {
+  hooks.delTrack(m.id);
+  for (const [key, fs] of [...fieldState]) {
+    if (fs.trackId === m.id) {
+      if (fs.track !== null) { clearInterval(fs.track); fs.track = null; }
+      fs.trackId = null;
+      if (fs.lock === null) fieldState.delete(key);
+    }
+  }
+}
+
+// -------------------------------------------------------------------- script
+function doEval(m) {
+  // block scope: top-level let/const can be re-run; the completion value is the result
+  const r = (0, eval)('{\n' + m.code + '\n}');
+  if (r !== undefined) {
+    if (r !== null && typeof r === 'object' && typeof r.then === 'function') {
+      r.then(v => scriptLog('=> ' + safeStr(v, 2000)), e => scriptLog('ERROR ' + errStr(e)));
+    } else scriptLog('=> ' + safeStr(r, 2000));
+  }
+}
+
+// ----------------------------------------------------------------- dispatcher
+const handlers = {
+  enum: doEnum,
+  enumCancel() { if (enumJob !== null) enumJob.cancel(true); },
+  info: doInfo,
+  inst: doInst,
+  create: doCreate,
+  call: doCall,
+  fieldGet: doFieldGet,
+  fieldSet: doFieldSet,
+  patch: doPatch,
+  patchDel: doPatchDel,
+  hook: m => hooks.setHook(m),
+  hookDel: m => hooks.delHook(m.id),
+  track: doTrack,
+  trackDel: doTrackDel,
+  record: m => features.record(m.on, m.scope),
+  monitor: m => features.monitor(m.on),
+  dump: () => features.dumpDex(),
+  eval: doEval,
+  settings: m => features.setPublish(m.publish),
+  publish: m => features.publishFile(m.path, m.name, m.mime),
+  clip: m => features.copyText(m.text),
+  release: m => releaseHandles(m.hs)
+};
+
+// Commands whose UI element waits for an answer get an error reply, so it never hangs.
+function failReply(m, e) {
+  const msg = errStr(e);
+  switch (m.t) {
+    case 'enum': emit({ t: 'classes', ctx: m.ctx, items: [], truncated: false, error: msg }); break;
+    case 'info': emit({ t: 'info', ctx: m.ctx, cls: m.cls, error: msg }); break;
+    case 'inst': emit({ t: 'inst', ctx: m.ctx, items: [], error: msg }); break;
+    case 'create': emit({ t: 'created', ctx: m.ctx, ok: false, error: msg }); break;
+    case 'call': emit({ t: 'callResult', ctx: m.ctx, key: m.key, ok: false, text: msg, cls: m.cls }); break;
+    case 'fieldGet': emit({ t: 'fieldVal', ctx: m.ctx, ok: false, val: msg }); break;
+    case 'record': emit({ t: 'status', k: 'recorder', on: false }); break;
+    case 'monitor': emit({ t: 'status', k: 'monitor', on: false }); break;
+    case 'eval': scriptLog('ERROR ' + msg); break;
+    default: break;
+  }
+}
+
+export function dispatch(m) {
+  const h = handlers[m.t];
+  if (h === undefined) return;
+  try {
+    h(m);
+  } catch (e) {
+    diag(m.t + ' failed: ' + e);
+    toast(m.t + ': ' + errStr(e));
+    failReply(m, e);
+  }
+}

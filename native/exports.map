@@ -1,1 +1,19 @@
-{ global: JNI_OnLoad; tool_surface; tool_surface_from_java; tool_surface_resize; tool_surface_destroy; tool_touch; tool_text; tool_special; local: *; };
+# Symbols the Java agent resolves via Module.getExportByName('libtool.so', ...) at runtime
+# (see agent/overlay.js's natives()) plus JNI_OnLoad, which the system loader looks up by
+# name. Everything else stays hidden: -fvisibility=hidden in CMakeLists.txt already hides
+# per-symbol, but a version script is what actually controls what ends up in the .dynsym table,
+# so a function missing from this list is invisible to Module.getExportByName() even if it is
+# marked __attribute__((visibility("default"))) in the source.
+{
+  global:
+    JNI_OnLoad;
+    tool_surface_from_java;
+    tool_surface_resize;
+    tool_surface_destroy;
+    tool_touch;
+    tool_text;
+    tool_special;
+    tool_want_text;
+  local:
+    *;
+};

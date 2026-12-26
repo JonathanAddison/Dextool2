@@ -1,55 +1,91 @@
-# libtool — in-app Frida-powered ImGui runtime toolbox (no root / no frida-server / no gadget)
+# libtool (Dextool2)
 
-One standalone `libtool.so`. Drop it into an APK's `lib/<abi>/`, add
-`System.loadLibrary("tool")` to the main activity, rebuild, sign, install.
-The ImGui menu renders on a translucent SurfaceView inside the app's own
-window — **no overlay permission**.
+An in-app reverse-engineering toolbox for Android: a single `libtool.so` that embeds the
+Frida GumJS runtime, a native ImGui overlay and a Java bridge. Inject it into an app (no root,
+no frida-server, no gadget) and a floating toggle opens a menu on top of the running app.
 
-## How it works
-- Embeds **frida-gum + GumJS (QuickJS)** devkit statically (the only part of
-  Frida we need — no frida-core, no server, no gadget, no root).
-- Bundles **frida-java-bridge** into the agent via frida-compile.
-- Java-side overlay/IME/lifecycle is done entirely from the agent
-  (`Java.registerClass`), so the .so is truly self-contained.
-- UI: Dear ImGui (GLES3) on its own EGL surface + hidden EditText IME proxy.
+| Tab | What it does |
+|---|---|
+| **Classes** | Search loaded classes / methods / fields. Per class window: fields (read, set, lock, watch), methods (call, patch arguments / return value, track, hook with JS), instances (find on the heap, create) and an object picker for object-typed arguments. |
+| **Patches / Hooks / Trackers** | Everything registered from the class windows, editable in place. |
+| **Dumper** | Scans process memory for DEX images and dumps them (also to Downloads). |
+| **Recorder** | Hooks the methods of loaded classes under a package prefix and logs calls; tap a line to open the class. |
+| **Monitor** | TLS plaintext (libraries that export `SSL_read` / `SSL_write`) and `URL.openConnection`, with the Java caller stack. |
+| **Script** | Run Frida JS (`Java`, `Interceptor`, `Memory` ...) in the app. |
+| **Settings** | Font scale, opacity, theme, log cap, Downloads publishing, native crash reports, log export. |
 
-## Tabs
-Settings / Patches / Hooks / Trackers / Dumper / Recorder / Monitor / Script / Classes.
-Classes windows are isolated (own filters), `+` adds windows, class search by
-class/method(name,return,param)/field(name,type), per-method Call/Patch/Track/Hook,
-per-field value/Set/Patch(lock)/Track(watch), instance Find (Java.choose) / Create,
-object-arg picker with find/create. Logs are clickable -> open caller class.
+The C++ side is only a controller: all Java logic lives in the agent (`agent/`) and talks to the
+UI through JSON messages (`ui::route` <-> `bridge::post`).
 
-## Build
-Push `.github/workflows/tool.yml` to an empty repo and run the workflow.
-Artifacts: `libtool-arm64-v8a.so`, `libtool-armeabi-v7a.so`, signed
-`tooltest.apk`, `inject.py`, full sources (auto-committed on first run).
+## Layout
 
-## Inject into your own APK
+```
+agent/        Frida agent (ES modules, bundled with esbuild into one script embedded in libtool.so)
+  index.js      entry: bootstrap, console redirect, command loop
+  core.js       command dispatcher, class search / info / call / create / fields
+  hooks.js      one state machine for patch / hook / track / record on method overloads
+  reflect.js    class-loader aware class lookup, member tables, field access
+  features.js   dex dumper, recorder, TLS/URL monitor, crash capture, Downloads publishing
+  overlay.js    SurfaceView host, touch + soft keyboard bridge
+  util.js       message sanitising, handle table, main-thread dispatch, value coercion
+native/       libtool.so: main (JNI_OnLoad + GumJS thread), renderer (EGL + ImGui thread),
+              ui (all tabs), diag (logging, crash reports, Downloads export), exports.map
+testapp/      tiny sample app to try the tool on (loads libtool itself)
+tools/inject.py   patch any APK: adds System.loadLibrary("tool") to the launcher activity
+tests/        agent scenarios (mocked Frida/Java), native end-to-end UI test, inject.py tests
+.github/workflows/tool.yml   test gate + Android build + signed test APK
+```
+
+## Build (GitHub Actions)
+
+Push the repository and run **Build libtool.so + test APK** (it also runs on every push to `main`).
+Artifact `libtool` contains `libtool-arm64-v8a.so`, `libtool-armeabi-v7a.so`, a signed `tooltest.apk`
+and `inject.py`. The `build` job only starts after the `test` job (lint, agent tests, native
+end-to-end test under ASan/UBSan) has passed.
+
+Pinned inputs: Frida devkit 16.7.19 (newest 16.x if that download fails), ImGui v1.90.9,
+nlohmann/json 3.11.3, NDK r26d, `frida-java-bridge` 6.3.9 and esbuild 0.28.2 (see `package-lock.json`).
+
+## Use
+
+```bash
+# try it: install tooltest.apk, open it, tap the neon toggle
+
+# patch another app (needs apktool, zipalign, apksigner, keytool on PATH)
+mkdir -p libs/arm64-v8a libs/armeabi-v7a
+cp libtool-arm64-v8a.so   libs/arm64-v8a/libtool.so
+cp libtool-armeabi-v7a.so libs/armeabi-v7a/libtool.so
 python3 tools/inject.py app.apk --libs ./libs --out patched.apk
-(needs apktool, zipalign, apksigner on PATH)
+adb install patched.apk
+```
 
-## Crash logs & dumps
-Written to `Android/data/<pkg>/files/tool/` (always accessible), and copied
-to public **Downloads** via MediaStore on API 29+ (toggle in Settings).
+Diagnostics: `files/tool/diag.log` and `files/tool/pending/` (native crash reports) inside the app's
+data dir, mirrored to `Android/data/<pkg>/files/tool/` and - if enabled in Settings - exported to the
+public Downloads folder (`libtool_diag.log`, `libtool_crash_*.txt`, `libtool_classes_*.dex`).
 
-## Honest limitations / roadmap
-- **Smali live edit = phase 2.** Plan: embed baksmali/smali (dexlib2) as a
-  dex payload loaded with InMemoryDexClassLoader; disassemble target class,
-  reassemble edited method, load and redirect via the hook dispatcher.
-  UI slot exists; Java(JS) and Noop modes work today.
-- Field tracking is a 1s value-change watch (no ART field watchpoints).
-- Recorder hooks all methods under a scope prefix (capped 300 classes /
-  3000 methods). Whole-app unbounded tracing is not practical in-process.
-- `Java.choose` depends on frida-java-bridge heap walking; may fail on some
-  new ROMs. Monitor covers TLS plaintext + URL opens (OkHttp-specific
-  request/response enrichment is phase 2).
-- If a pinned Frida devkit 404s, CI falls back to the latest 16.x release.
-  If the gum C API ever changes arity, build with
-  `-DCMAKE_CXX_FLAGS="-DGUM_CREATE_NO_SNAPSHOT -DGUM_POST_NO_DATA"`.
+## Tests
 
-Use only on apps you own or are authorized to test.
+```bash
+npm ci
+npm run lint            # eslint (no-undef etc.) over agent/ and tests/js/
+npm test                # 30 agent scenarios + 7 boot checks against a mocked Frida / Java bridge
+python3 tests/tools/test_inject.py
+# native end-to-end UI test: needs deps/imgui (v1.90.9), deps/json/nlohmann/json.hpp, a JDK for jni.h
+bash tests/native/run.sh            # ASan + UBSan   (SAN=thread for ThreadSanitizer)
+```
 
-## Licenses
-Frida/gum: wxWindows Library Licence. frida-java-bridge: MIT.
-Dear ImGui: MIT. nlohmann/json: MIT. This repo: MIT.
+The native test compiles `renderer.cpp` and `ui.cpp` for the host with fake EGL / GLES and drives
+the real render thread through `tool_touch()` / `tool_text()` exactly like Android does, finding
+widgets through ImGui's test-engine hooks and checking the JSON that reaches the agent.
+
+## Known limits (not solved, by design or lack of a device to verify)
+
+* Everything that needs a real device is untested here: the NDK build, ART / hidden-API behaviour,
+  the soft keyboard, TLS hooking on a given Android version, activity / surface lifecycles.
+* TLS monitoring only sees libraries that export `SSL_read` / `SSL_write` (system `libssl.so` and
+  some bundled stacks). Conscrypt inside the Android runtime usually does not, so plain
+  `HttpsURLConnection` / OkHttp traffic shows as `URL.openConnection` only.
+* ImGui has no touch-drag scrolling: long lists scroll with their (enlarged) scrollbar.
+* Only Latin glyphs are loaded; other scripts in class names / strings show as `?`.
+* Field patch / watch work on static primitive and `String` fields only.
+* The Recorder is capped (300 classes / 3000 methods) and refuses scopes shorter than 3 characters.

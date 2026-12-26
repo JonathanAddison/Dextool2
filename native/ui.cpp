@@ -1,614 +1,1107 @@
 #include "state.h"
 #include "diag.h"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_stdlib.h>
 #include <algorithm>
-#include <fstream>
+#include <cctype>
+#include <cfloat>
 #include <cmath>
-void toolSetDir(const std::string&);
-static int req(){ return G.nextReq++; }
-static ImU32 typeCol(const std::string& t){
-  if(t=="void") return IM_COL32(150,150,150,255);
-  if(t=="boolean") return IM_COL32(255,120,180,255);
-  if(t=="int"||t=="long"||t=="short"||t=="byte") return IM_COL32(110,180,255,255);
-  if(t=="float"||t=="double") return IM_COL32(90,220,220,255);
-  if(t=="char") return IM_COL32(120,220,160,255);
-  if(t=="java.lang.String"||t=="java.lang.CharSequence") return IM_COL32(240,220,110,255);
-  if(!t.empty()&&t.back()==']') return IM_COL32(200,150,255,255);
-  return IM_COL32(255,170,90,255);
+#include <cstdio>
+#include <fstream>
+
+namespace {
+
+// ============================================================================ helpers
+float H(float lines) { return ImGui::GetTextLineHeightWithSpacing() * lines; }
+
+std::string lower(std::string s) {
+  for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+  return s;
 }
-static std::string sigOf(const MethodInfo& m){
-  std::string s=m.ret+" "+m.n+"("; for(size_t i=0;i<m.p.size();i++){ if(i)s+=", "; s+=m.p[i]; } return s+")";
-}
-static std::string hookTemplate(const MethodInfo& m){
-  std::string s="// "+sigOf(m)+"\n// a[i] = arguments (typed), orig() = call original\n";
-  for(size_t i=0;i<m.p.size();i++) s+="// a["+std::to_string(i)+"] : "+m.p[i]+"\n";
-  s+="return orig();\n"; return s;
-}
-namespace ui {
-static json patchJson(const PatchRec& p);
-static json hookJson(const HookRec& h);
-void toast(const std::string& s){ G.toasts.push_back({s,4.0f}); }
-static std::vector<std::pair<std::string,long long>> g_openQueue;
-void openClass(const std::string& cls,long long h){ g_openQueue.push_back({cls,h}); }
-static void flushOpen(){
-  for(auto& q:g_openQueue){
-    ClassWindow w; w.id=G.nextWin++; w.isList=false; w.cls=q.first; w.handle=q.second;
-    w.title=q.second?(q.first+" @"+std::to_string(q.second)):q.first;
-    G.wins.push_back(w); G.activeWin=w.id;
-    bridge::post({{"t","info"},{"id",req()},{"cls",q.first},{"h",q.second},{"ctx",{{"w",w.id},{"k","info"}}}});
+
+// "[Ljava.lang.String;" -> "String[]", "com.foo.Bar$Baz" -> "Bar$Baz"
+std::string prettyType(const std::string& t) {
+  size_t dims = 0;
+  while (dims < t.size() && t[dims] == '[') dims++;
+  std::string base = t.substr(dims);
+  if (dims) {
+    if (base.size() > 2 && base[0] == 'L' && base.back() == ';') base = base.substr(1, base.size() - 2);
+    else if (base.size() == 1) {
+      switch (base[0]) {
+        case 'B': base = "byte"; break;
+        case 'C': base = "char"; break;
+        case 'D': base = "double"; break;
+        case 'F': base = "float"; break;
+        case 'I': base = "int"; break;
+        case 'J': base = "long"; break;
+        case 'S': base = "short"; break;
+        case 'Z': base = "boolean"; break;
+        default: break;
+      }
+    }
   }
-  g_openQueue.clear();
+  const size_t dot = base.find_last_of('.');
+  if (dot != std::string::npos) base = base.substr(dot + 1);
+  for (size_t i = 0; i < dims; i++) base += "[]";
+  return base;
 }
-static ClassWindow* winById(int id){ for(auto& w:G.wins) if(w.id==id) return &w; return nullptr; }
-static ArgEditor* editorByCtx(ClassWindow& w,const json& c){
-  std::string e=c.value("e",""), m=c.value("m","");
-  if(e=="ctor") return &w.ctorArgs;
-  if(w.mu.count(m)){ if(e=="call") return &w.mu[m].callArgs; if(e=="patch") return &w.mu[m].patchArgs; }
+
+ImU32 typeCol(const std::string& t) {
+  if (t == "void") return IM_COL32(150, 150, 150, 255);
+  if (t == "boolean") return IM_COL32(255, 120, 180, 255);
+  if (t == "int" || t == "long" || t == "short" || t == "byte") return IM_COL32(110, 180, 255, 255);
+  if (t == "float" || t == "double") return IM_COL32(90, 220, 220, 255);
+  if (t == "char") return IM_COL32(120, 220, 160, 255);
+  if (ArgEditor::isStringType(t)) return IM_COL32(240, 220, 110, 255);
+  if (!t.empty() && (t.back() == ']' || t[0] == '[')) return IM_COL32(200, 150, 255, 255);
+  return IM_COL32(255, 170, 90, 255);
+}
+void typeText(const std::string& t) {
+  ImGui::PushStyleColor(ImGuiCol_Text, typeCol(t));
+  ImGui::TextUnformatted(prettyType(t).c_str());
+  ImGui::PopStyleColor();
+}
+
+std::string memberSig(const MethodInfo& m) {
+  std::string s = m.n + "(";
+  for (size_t i = 0; i < m.p.size(); i++) { if (i) s += ", "; s += prettyType(m.p[i]); }
+  return s + ")";
+}
+
+std::string hookTemplate(const MethodInfo& m) {
+  std::string s = "// " + prettyType(m.ret) + " " + memberSig(m) + "\n// a[i] = arguments, orig() = call the original\n";
+  for (size_t i = 0; i < m.p.size(); i++) s += "// a[" + std::to_string(i) + "] : " + m.p[i] + "\n";
+  return s + "return orig();\n";
+}
+
+void capLog(std::deque<LogEntry>& d) {
+  const size_t cap = (size_t)std::clamp(G.cfg.logCap, 10, 20000);
+  while (d.size() > cap) d.pop_front();
+}
+
+void post(const json& j) { bridge::post(j); }
+void copyText(const std::string& s) { post(json{{"t", "clip"}, {"text", s}}); ui::toast("copying..."); }
+
+ClassWindow* winById(int id) {
+  for (auto& w : G.wins) if (w.id == id) return &w;
   return nullptr;
 }
-// ---------------- routing ----------------
-void route(const json& j){
-  std::lock_guard<std::mutex> lk(G.mtx);
-  std::string t=j.value("t","");
-  if(t=="paths"){ G.cfg.dir=j.value("dir",""); G.cfg.pkg=j.value("pkg",""); G.cfg.sdk=j.value("sdk",0);
-    toolSetDir(G.cfg.dir); snprintf(G.recScope,sizeof G.recScope,"%s",G.cfg.pkg.c_str());
-    std::ifstream f(G.cfg.dir+"/settings.json");
-    if(f){ try{ json s; f>>s; G.cfg.fontScale=s.value("fontScale",1.0f); G.cfg.opacity=s.value("opacity",0.95f);
-      G.cfg.theme=s.value("theme",0); G.cfg.logCap=s.value("logCap",2000);
-      G.cfg.publishDownloads=s.value("publishDownloads",true);}catch(...){} }
-    return; }
-  if(t=="ready"){ toast("agent ready"); return; }
-  if(t=="toast"){ toast(j.value("msg","")); return; }
-  if(t=="clip"){ ImGui::SetClipboardText(j.value("text","").c_str()); return; }
-  if(t=="log"){
-    std::string ch=j.value("ch","script"); LogEntry e;
-    e.text=j.value("text",""); e.cls=j.value("cls",""); e.raw=j;
-    if(j.contains("stack")) for(auto& f:j["stack"]) e.stack.push_back({f.value("c",""),f.value("s","")});
-    auto cap=[&](std::deque<LogEntry>& d){ d.push_back(e); while((int)d.size()>G.cfg.logCap) d.pop_front(); };
-    if(ch=="track"){ std::string id=j.value("id",""); if(G.tracks.count(id)){ auto& d=G.tracks[id].log;
-        d.push_back(e); while((int)d.size()>G.cfg.logCap) d.pop_front(); } }
-    else if(ch=="record") cap(G.recordLog);
-    else if(ch=="monitor") cap(G.monitorLog);
-    else cap(G.scriptLog);
-    return; }
-  json c=j.value("ctx",json::object()); ClassWindow* wp=winById(c.value("w",-1));
-  if(t=="callResult"&&wp){ std::string m=c.value("m",""); auto& mu=wp->mu[m];
-    mu.callResult=(j.value("ok",false)?"= ":"ERROR: ")+j.value("text","");
-              G.callResults[j.value("key","")]=mu.callResult;
-    mu.callLog.push_back({mu.callResult,j.value("cls",""),{},{}}); return; }
-  if(!wp) return;
-  ClassWindow& w=*wp;
-  if(t=="classes"){ w.results=j.value("items",std::vector<std::string>{}); w.searching=false; }
-  else if(t=="info"){ w.loaded=true; w.methods.clear(); w.fields.clear();
-    for(auto& m:j.value("methods",json::array())){ MethodInfo mi; mi.n=m.value("n",""); mi.mods=m.value("mods","");
-      mi.ret=m.value("ret","void"); mi.st=m.value("st",false); mi.ov=m.value("ov",-1);
-      mi.p=m.value("p",std::vector<std::string>{}); w.methods.push_back(mi); }
-    for(auto& f:j.value("fields",json::array())){ FieldInfo fi; fi.n=f.value("n",""); fi.mods=f.value("mods","");
-      fi.t=f.value("t",""); fi.st=f.value("st",false); fi.v=f.value("v",""); w.fields.push_back(fi); }
-    w.ctors=j.value("ctors",json::array());
-    if(!w.ctors.empty()){ std::vector<std::string> t0=w.ctors[0].get<std::vector<std::string>>();
-      w.ctorArgs.init(t0,false); } }
-  else if(t=="inst"){ std::string k=c.value("k","");
-    std::vector<InstanceInfo> items;
-    for(auto& i:j.value("items",json::array())) items.push_back({i.value("h",0LL),i.value("s","")});
-    if(k=="find") w.instances=items;
-    else if(k=="argfind"){ if(ArgEditor* e=editorByCtx(w,c)){ e->results=items; e->busy=false; } } }
-  else if(t=="created"){ std::string k=c.value("k",""); long long h=j.value("h",0LL);
-    if(k=="create") openClass(w.cls,h);
-    else if(k=="argcreate"){ if(ArgEditor* e=editorByCtx(w,c)){ int i=c.value("i",0);
-      if(i>=0&&i<(int)e->vals.size()){ e->vals[i]=json{{"k","obj"},{"h",h}}; e->popupFor=-1; e->busy=false; } } }
-    else if(k=="ctorcreate") openClass(j.value("cls",w.cls),h); }
-  else if(t=="fieldVal"){ std::string m=c.value("m",""); if(w.mu.count(m)) w.mu[m].fieldVal=j.value("val",""); }
+
+ArgEditor* editorByCtx(const json& c) {
+  const std::string e = jx::str(c, "e"), m = jx::str(c, "m");
+  if (e == "pp") {
+    auto it = G.patches.find(jx::str(c, "p"));
+    return it == G.patches.end() ? nullptr : &it->second.ed;
+  }
+  ClassWindow* w = winById((int)jx::num(c, "w", -1));
+  if (!w) return nullptr;
+  if (e == "ctor") return &w->ctorArgs;
+  auto it = w->mu.find(m);
+  if (it == w->mu.end()) return nullptr;
+  if (e == "call") return &it->second.callArgs;
+  if (e == "patch") return &it->second.patchArgs;
+  return nullptr;
 }
-// ---------------- shared widgets ----------------
-static void drawStack(const std::vector<StackFrame>& st){
-  for(auto& f:st){ ImGui::PushStyleColor(ImGuiCol_Text,typeCol("obj"));
-    if(ImGui::Selectable(f.s.c_str())) openClass(f.c);
-    ImGui::PopStyleColor(); }
+
+// ---- messages to the agent
+json patchJson(const PatchRec& p) {
+  json j{{"t", "patch"}, {"id", p.id}, {"cls", p.cls}, {"member", p.member}, {"isField", p.isField},
+         {"enabled", p.enabled}, {"ov", p.ov}, {"nargs", (int)p.params.size()}, {"type", p.type}, {"retType", p.retType}};
+  if (p.isField) { j["value"] = p.value; j["lock"] = p.lock; }
+  else { j["args"] = p.ed.vals; j["ret"] = p.ret; }
+  return j;
 }
-static LogEntry g_detail; static bool g_detailOpen=false; static bool g_detailShow=false;
-static void drawLog(std::deque<LogEntry>& log,bool openCls){
-  ImGui::BeginChild("##log",ImVec2(-1,220),true);
-  int n=(int)log.size(); int start=std::max(0,n-150);
-  for(int i=start;i<n;i++){
-    auto& e=log[i];
-    ImGui::PushID(i);
-    if(ImGui::Selectable(e.text.c_str())){
-      if(openCls&&!e.cls.empty()) openClass(e.cls);
-      else if(!e.stack.empty()){ g_detail=e; g_detailOpen=true; }
-    }
+json hookJson(const HookRec& h) {
+  return json{{"t", "hook"}, {"id", h.id}, {"cls", h.cls}, {"member", h.name}, {"ov", h.ov},
+              {"nargs", (int)h.params.size()}, {"mode", h.mode}, {"code", h.code}, {"enabled", h.enabled}};
+}
+json trackJson(const TrackRec& t, bool on) {
+  return json{{"t", "track"}, {"id", t.id}, {"cls", t.cls}, {"member", t.member}, {"ov", t.ov},
+              {"nargs", t.nargs}, {"isField", t.isField}, {"on", on}};
+}
+
+// ============================================================ window / theme state
+std::vector<std::pair<std::string, long long>> g_openQueue;
+bool g_selectClasses = false;
+int g_themeApplied = -1;
+LogEntry g_detail;
+bool g_detailShow = false, g_detailFocus = false;
+
+void applyTheme() {
+  if (g_themeApplied == G.cfg.theme) return;
+  g_themeApplied = G.cfg.theme;
+  if (G.cfg.theme == 1) ImGui::StyleColorsLight();
+  else if (G.cfg.theme == 2) ImGui::StyleColorsClassic();
+  else ImGui::StyleColorsDark();
+}
+
+void requestInfo(const ClassWindow& w) {
+  post(json{{"t", "info"}, {"cls", w.cls}, {"h", w.handle}, {"ctx", {{"w", w.id}, {"k", "info"}}}});
+}
+
+std::string windowTitle(const std::string& cls, long long h) {
+  const size_t dot = cls.find_last_of('.');
+  std::string t = dot == std::string::npos ? cls : cls.substr(dot + 1);
+  if (h) t += " #" + std::to_string(h);
+  return t;
+}
+
+void flushOpen() {
+  if (g_openQueue.empty()) return;
+  for (const auto& q : g_openQueue) {
+    ClassWindow* existing = nullptr;
+    for (auto& w : G.wins) if (!w.isList && w.cls == q.first && w.handle == q.second) { existing = &w; break; }
+    if (existing) { existing->open = true; existing->focus = true; continue; }
+    ClassWindow w;
+    w.id = G.nextWin++;
+    w.isList = false;
+    w.cls = q.first;
+    w.handle = q.second;
+    w.title = windowTitle(q.first, q.second);
+    w.focus = true;
+    G.wins.push_back(w);
+    requestInfo(G.wins.back());
+  }
+  g_openQueue.clear();
+  g_selectClasses = true;
+  G.menuOpen = true;
+}
+
+void showDetail(const LogEntry& e) {
+  g_detail = e;
+  g_detailShow = true;
+  g_detailFocus = true;
+}
+
+// ============================================================================ widgets
+void drawStack(const std::vector<StackFrame>& st) {
+  for (size_t i = 0; i < st.size(); i++) {
+    ImGui::PushID((int)i);
+    ImGui::PushStyleColor(ImGuiCol_Text, typeCol("obj"));
+    if (ImGui::Selectable(st[i].s.c_str())) ui::openClass(st[i].c);
+    ImGui::PopStyleColor();
     ImGui::PopID();
   }
-  if(ImGui::GetScrollY()>=ImGui::GetScrollMaxY()-4) ImGui::SetScrollHereY(1.0f);
+}
+
+enum class LogKind { Record, Script, Track, Monitor };
+
+void onLogClick(const LogEntry& e, LogKind k) {
+  if (k == LogKind::Record && !e.cls.empty()) { ui::openClass(e.cls); return; }
+  showDetail(e);
+}
+
+// One line per entry, clipped (cheap even with thousands of entries), sticks to the bottom.
+void drawLog(const char* id, const std::deque<LogEntry>& log, LogKind kind, float height) {
+  ImGui::BeginChild(id, ImVec2(-FLT_MIN, height), true, ImGuiWindowFlags_HorizontalScrollbar);
+  const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f;
+  ImGuiListClipper clip;
+  clip.Begin((int)log.size());
+  while (clip.Step()) {
+    for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+      ImGui::PushID(i);
+      if (ImGui::Selectable(log[i].text.c_str())) onLogClick(log[i], kind);
+      ImGui::PopID();
+    }
+  }
+  if (atBottom) ImGui::SetScrollHereY(1.0f);
   ImGui::EndChild();
 }
-static void argEditor(ArgEditor& ed,const char* base,int wid,const std::string& mkey,const char* ekey,bool skipMode){
-  for(size_t i=0;i<ed.types.size();i++){
+
+struct EditorCtx { int w; const char* e; std::string m, p; };
+
+json editorCtx(const EditorCtx& cx, const char* kind, int idx) {
+  return json{{"w", cx.w}, {"k", kind}, {"m", cx.m}, {"e", cx.e}, {"p", cx.p}, {"i", idx}};
+}
+
+// One row per argument. patchMode adds a checkbox per argument ("rewrite this one").
+void argEditor(ArgEditor& ed, const EditorCtx& cx, bool patchMode) {
+  for (size_t i = 0; i < ed.types.size() && i < ed.vals.size(); i++) {
     ImGui::PushID((int)i);
-    const std::string& ty=ed.types[i];
-    json& val=ed.vals[i];
-    bool skip=skipMode&&val.value("k","skip")=="skip";
-    if(skipMode){ bool on=!skip; ImGui::Checkbox("patch",&on);
-      val["k"]=on?(ArgEditor::isText(ty)?"prim":"obj"):"skip"; ImGui::SameLine(); }
-    ImGui::TextColored(ImColor(typeCol(ty)),"%s",ty.c_str()); ImGui::SameLine();
-    if(ArgEditor::isText(ty)){
-      std::string v=val.value("v","");
-      ImGui::SetNextItemWidth(-1);
-      if(ImGui::InputText("##v",&v)){ val["k"]=ty=="java.lang.String"||ty=="java.lang.CharSequence"?"str":"prim"; val["v"]=v; }
-    }else{
-      std::string lab=val.value("k","null")=="obj"?("object #"+std::to_string(val.value("h",0LL))):"null";
-      if(ImGui::Button(lab.c_str())) ed.popupFor=(int)i;
-      ImGui::SameLine(); if(ImGui::SmallButton("null")) val=json{{"k","null"}};
-    }
-    if(ed.popupFor==(int)i){
-      ImGui::Indent(); ImGui::BeginChild("##find",ImVec2(-1,170),true);
-      ImGui::Text("find object: %s",ty.c_str());
-      if(ImGui::Button("Find instances")){ ed.busy=true;
-        bridge::post({{"t","inst"},{"id",req()},{"cls",ty},
-          {"ctx",{{"w",wid},{"k","argfind"},{"m",mkey},{"e",ekey},{"i",(int)i}}}}); }
+    const std::string& ty = ed.types[i];
+    json& val = ed.vals[i];
+    std::string kind = jx::str(val, "k", "skip");
+    if (patchMode) {
+      bool on = kind != "skip";
+      if (ImGui::Checkbox("##on", &on)) val = on ? ArgEditor::base(ty) : json{{"k", "skip"}};
       ImGui::SameLine();
-      if(ImGui::Button("Create (default args)")){ ed.busy=true;
-        bridge::post({{"t","create"},{"id",req()},{"cls",ty},{"sel",-1},{"args",json::array()},
-          {"ctx",{{"w",wid},{"k","argcreate"},{"m",mkey},{"e",ekey},{"i",(int)i}}}}); }
-      ImGui::SameLine(); if(ImGui::Button("Close")) ed.popupFor=-1;
-      if(ed.busy) ImGui::TextDisabled("working...");
-      for(auto& in:ed.results){
-        std::string l=in.label+" ##"+std::to_string(in.h);
-        if(ImGui::Selectable(l.c_str())){ val=json{{"k","obj"},{"h",in.h}}; ed.popupFor=-1; }
+      kind = jx::str(val, "k", "skip");
+    }
+    typeText(ty);
+    ImGui::SameLine();
+    if (kind == "skip") {
+      ImGui::TextDisabled("(unchanged)");
+    } else if (ArgEditor::isText(ty)) {
+      std::string v = jx::str(val, "v");
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      if (ImGui::InputText("##v", &v)) { val["k"] = ArgEditor::isStringType(ty) ? "str" : "prim"; val["v"] = v; }
+    } else {
+      const std::string lab = kind == "obj" ? "object #" + std::to_string(jx::num(val, "h")) : std::string("null");
+      if (ImGui::Button((lab + "##pick").c_str())) ed.popupFor = (int)i;
+      ImGui::SameLine();
+      if (ImGui::SmallButton("null")) val = json{{"k", "null"}};
+    }
+    if (ed.popupFor == (int)i) {
+      ImGui::Indent();
+      ImGui::BeginChild("##find", ImVec2(-FLT_MIN, H(9)), true);
+      ImGui::Text("find object: %s", prettyType(ty).c_str());
+      if (ImGui::Button("Find instances")) {
+        ed.busy = true;
+        post(json{{"t", "inst"}, {"cls", ty}, {"ctx", editorCtx(cx, "argfind", (int)i)}});
       }
-      ImGui::EndChild(); ImGui::Unindent();
+      ImGui::SameLine();
+      if (ImGui::Button("Create (default args)")) {
+        ed.busy = true;
+        post(json{{"t", "create"}, {"cls", ty}, {"defaults", true}, {"sel", -1}, {"args", json::array()},
+                  {"ctx", editorCtx(cx, "argcreate", (int)i)}});
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Close")) ed.popupFor = -1;
+      if (ed.busy) ImGui::TextDisabled("working...");
+      for (size_t r = 0; r < ed.results.size(); r++) {
+        ImGui::PushID((int)r);
+        if (ImGui::Selectable(ed.results[r].label.c_str())) {
+          val = json{{"k", "obj"}, {"h", ed.results[r].h}};
+          ed.popupFor = -1;
+        }
+        ImGui::PopID();
+      }
+      ImGui::EndChild();
+      ImGui::Unindent();
     }
     ImGui::PopID();
   }
 }
-// ---------------- tabs ----------------
-static void tabSettings(){
-  ImGui::SliderFloat("Font scale",&G.cfg.fontScale,0.6f,2.5f);
-  ImGui::SliderFloat("Window opacity",&G.cfg.opacity,0.3f,1.0f);
-  ImGui::Combo("Theme",&G.cfg.theme,"Dark\0Light\0Classic\0");
-  if(G.cfg.theme==0)ImGui::StyleColorsDark(); else if(G.cfg.theme==1)ImGui::StyleColorsLight(); else ImGui::StyleColorsClassic();
-  ImGui::InputInt("Log cap",&G.cfg.logCap);
-  ImGui::Checkbox("Publish dumps/crashes to Downloads (MediaStore, API29+)",&G.cfg.publishDownloads);
-  ImGui::Checkbox("Native crash handler",&G.cfg.crashHandler);
-  ImGui::TextWrapped("Files dir: %s",G.cfg.dir.c_str());
-  ImGui::TextWrapped("Package: %s  SDK: %d",G.cfg.pkg.c_str(),G.cfg.sdk);
-  if(ImGui::Button("Save settings")){
-    json s{{"fontScale",G.cfg.fontScale},{"opacity",G.cfg.opacity},{"theme",G.cfg.theme},
-           {"logCap",G.cfg.logCap},{"publishDownloads",G.cfg.publishDownloads}};
-    std::ofstream f(G.cfg.dir+"/settings.json"); f<<s.dump(2);
-    bridge::post({{"t","settings"},{"publish",G.cfg.publishDownloads}});
-    toast("saved");
+
+// ============================================================================= routing
+void setStatus(const std::string& k, bool on) {
+  if (k == "recorder") G.recorderOn = on;
+  else if (k == "monitor") G.monitorOn = on;
+  else if (k == "dump") G.dumping = on;
+}
+
+void loadSettings() {
+  if (G.cfg.dir.empty()) return;
+  std::ifstream f(G.cfg.dir + "/settings.json");
+  if (!f) return;
+  json s = json::parse(f, nullptr, false);
+  if (s.is_discarded() || !s.is_object()) return;
+  G.cfg.fontScale = (float)std::clamp(jx::dbl(s, "fontScale", 1.0), 0.6, 2.5);
+  G.cfg.opacity = (float)std::clamp(jx::dbl(s, "opacity", 0.95), 0.3, 1.0);
+  G.cfg.theme = (int)std::clamp<long long>(jx::num(s, "theme", 0), 0, 2);
+  G.cfg.logCap = (int)std::clamp<long long>(jx::num(s, "logCap", 2000), 10, 20000);
+  G.cfg.publishDownloads = jx::flag(s, "publishDownloads", true);
+  G.cfg.crashHandler = jx::flag(s, "crashHandler", true);
+}
+
+bool saveSettings() {
+  if (G.cfg.dir.empty()) return false;
+  const json s{{"fontScale", G.cfg.fontScale}, {"opacity", G.cfg.opacity}, {"theme", G.cfg.theme},
+               {"logCap", G.cfg.logCap}, {"publishDownloads", G.cfg.publishDownloads}, {"crashHandler", G.cfg.crashHandler}};
+  const std::string path = G.cfg.dir + "/settings.json", tmp = path + ".tmp";
+  {
+    std::ofstream f(tmp);
+    if (!f) return false;
+    f << s.dump(2);
+    if (!f.good()) return false;
   }
-  if(ImGui::Button("Export logs to Downloads")){ tool_export_logs(); toast("exporting logs..."); }
+  return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+void applySettings() {
+  diag::setPublishEnabled(G.cfg.publishDownloads);
+  diag::setCrashHandlerEnabled(G.cfg.crashHandler);
+  post(json{{"t", "settings"}, {"publish", G.cfg.publishDownloads}});
+}
+
+void routeInfo(ClassWindow& w, const json& j) {
+  w.loaded = true;
+  w.methods.clear();
+  w.fields.clear();
+  w.ctors.clear();
+  const std::string err = jx::str(j, "error");
+  w.error = err;
+  if (!err.empty()) return;
+  w.mods = jx::str(j, "mods");
+  w.sup = jx::str(j, "sup");
+  for (const auto& m : jx::arr(j, "methods")) {
+    MethodInfo mi;
+    mi.n = jx::str(m, "n");
+    mi.ln = lower(mi.n);
+    mi.mods = jx::str(m, "mods");
+    mi.ret = jx::str(m, "ret", "void");
+    mi.st = jx::flag(m, "st");
+    mi.abs = jx::flag(m, "abs");
+    mi.ov = (int)jx::num(m, "ov", -1);
+    mi.p = jx::strs(m, "p");
+    mi.sig = memberSig(mi);
+    mi.key = w.cls + "::" + mi.n + "#" + std::to_string(mi.ov);
+    w.methods.push_back(std::move(mi));
+  }
+  for (const auto& f : jx::arr(j, "fields")) {
+    FieldInfo fi;
+    fi.n = jx::str(f, "n");
+    fi.ln = lower(fi.n);
+    fi.mods = jx::str(f, "mods");
+    fi.t = jx::str(f, "t");
+    fi.st = jx::flag(f, "st");
+    fi.v = jx::str(f, "v");
+    fi.key = w.cls + "::" + fi.n;
+    MemberUI& mu = w.mu[fi.key];
+    mu.fieldCur = fi.v;
+    if (!mu.fieldDirty) mu.fieldEdit = fi.v;
+    w.fields.push_back(std::move(fi));
+  }
+  for (const auto& c : jx::arr(j, "ctors")) {
+    CtorInfo ci;
+    ci.p = jx::strs(c, "p");
+    ci.ov = (int)jx::num(c, "ov", -1);
+    std::string l = "(";
+    for (size_t i = 0; i < ci.p.size(); i++) { if (i) l += ", "; l += prettyType(ci.p[i]); }
+    ci.label = l + ")";
+    w.ctors.push_back(std::move(ci));
+  }
+  if (w.ctorSel < 0 || w.ctorSel >= (int)w.ctors.size()) w.ctorSel = 0;
+  if (!w.ctors.empty()) w.ctorArgs.init(w.ctors[w.ctorSel].p, false);
+}
+
+std::vector<InstanceInfo> parseInstances(const json& j) {
+  std::vector<InstanceInfo> items;
+  for (const auto& i : jx::arr(j, "items")) items.push_back({jx::num(i, "h"), jx::str(i, "s")});
+  return items;
+}
+
+}  // namespace
+
+// ================================================================================= API
+namespace ui {
+
+void toast(const std::string& s) {
+  G.toasts.push_back({s, 4.0f});
+  while (G.toasts.size() > 6) G.toasts.pop_front();
+}
+
+void openClass(const std::string& cls, long long h) {
+  if (!cls.empty()) g_openQueue.push_back({cls, h});
+}
+
+void route(const json& j) {
+  std::lock_guard<std::mutex> lk(G.mtx);
+  const std::string t = jx::str(j, "t");
+  static const json kNoCtx = json::object();
+  const json& c = (j.is_object() && j.contains("ctx") && j["ctx"].is_object()) ? j["ctx"] : kNoCtx;
+
+  if (t == "paths") {
+    G.cfg.dir = jx::str(j, "dir");
+    G.cfg.pkg = jx::str(j, "pkg");
+    G.cfg.sdk = (int)jx::num(j, "sdk");
+    diag::setDir(G.cfg.dir);
+    snprintf(G.recScope, sizeof G.recScope, "%s", G.cfg.pkg.c_str());
+    loadSettings();
+    applySettings();
+    return;
+  }
+  if (t == "ready") { G.agentReady = true; toast("agent ready"); return; }
+  if (t == "toast") { toast(jx::str(j, "msg")); return; }
+  if (t == "status") { setStatus(jx::str(j, "k"), jx::flag(j, "on")); return; }
+  if (t == "log") {
+    const std::string ch = jx::str(j, "ch", "script");
+    LogEntry e;
+    e.text = jx::str(j, "text");
+    e.cls = jx::str(j, "cls");
+    e.preview = jx::str(j, "preview");
+    for (const auto& f : jx::arr(j, "stack")) e.stack.push_back({jx::str(f, "c"), jx::str(f, "s")});
+    if (ch == "track") {
+      auto it = G.tracks.find(jx::str(j, "id"));
+      if (it != G.tracks.end()) { it->second.log.push_back(e); capLog(it->second.log); }
+    } else if (ch == "record") { G.recordLog.push_back(e); capLog(G.recordLog); }
+    else if (ch == "monitor") { G.monitorLog.push_back(e); capLog(G.monitorLog); }
+    else { G.scriptLog.push_back(e); capLog(G.scriptLog); }
+    return;
+  }
+
+  // answers that belong to an argument editor (class window, patch list or constructor)
+  if ((t == "inst" && jx::str(c, "k") == "argfind") || (t == "created" && jx::str(c, "k") == "argcreate")) {
+    if (ArgEditor* e = editorByCtx(c)) {
+      const int i = (int)jx::num(c, "i", -1);
+      if (t == "inst") e->results = parseInstances(j);
+      else if (jx::flag(j, "ok") && i >= 0 && i < (int)e->vals.size()) {
+        e->vals[i] = json{{"k", "obj"}, {"h", jx::num(j, "h")}};
+        e->popupFor = -1;
+      }
+      e->busy = false;
+    }
+    return;
+  }
+
+  ClassWindow* wp = winById((int)jx::num(c, "w", -1));
+  if (!wp) return;
+  ClassWindow& w = *wp;
+  if (t == "callResult") {
+    MemberUI& mu = w.mu[jx::str(c, "m")];
+    mu.calling = false;
+    mu.callResult = (jx::flag(j, "ok") ? "= " : "ERROR: ") + jx::str(j, "text");
+    mu.callLog.push_back({mu.callResult, jx::str(j, "cls"), std::string(), {}});
+    while (mu.callLog.size() > 20) mu.callLog.pop_front();
+  } else if (t == "classes") {
+    w.results = jx::strs(j, "items");
+    w.truncated = jx::flag(j, "truncated");
+    w.searching = false;
+    w.progress = -1;
+  } else if (t == "progress") {
+    w.progress = (int)jx::num(j, "pct", -1);
+  } else if (t == "info") {
+    routeInfo(w, j);
+  } else if (t == "inst") {
+    w.instances = parseInstances(j);
+    w.findBusy = false;
+  } else if (t == "created") {
+    if (jx::flag(j, "ok")) openClass(w.cls, jx::num(j, "h"));
+  } else if (t == "fieldVal") {
+    MemberUI& mu = w.mu[jx::str(c, "m")];
+    mu.fieldCur = jx::str(j, "val");
+    if (jx::flag(j, "ok")) { mu.fieldEdit = mu.fieldCur; mu.fieldDirty = false; }
+  }
+}
+
+}  // namespace ui
+
+// ================================================================================= tabs
+namespace {
+
+void tabSettings() {
+  ImGui::SliderFloat("Font scale", &G.cfg.fontScale, 0.6f, 2.5f);
+  ImGui::SliderFloat("Window opacity", &G.cfg.opacity, 0.3f, 1.0f);
+  ImGui::Combo("Theme", &G.cfg.theme, "Dark\0Light\0Classic\0");
+  ImGui::InputInt("Log cap", &G.cfg.logCap);
+  G.cfg.logCap = std::clamp(G.cfg.logCap, 10, 20000);
+  bool changed = ImGui::Checkbox("Publish dumps/crashes to Downloads", &G.cfg.publishDownloads);
+  changed = ImGui::Checkbox("Write native crash reports", &G.cfg.crashHandler) || changed;
+  if (changed) applySettings();
+  ImGui::TextWrapped("Files dir: %s", G.cfg.dir.c_str());
+  ImGui::TextWrapped("Package: %s   SDK: %d", G.cfg.pkg.c_str(), G.cfg.sdk);
+  if (ImGui::Button("Save settings")) ui::toast(saveSettings() ? "settings saved" : "could not save settings");
+  ImGui::SameLine();
+  if (ImGui::Button("Export logs to Downloads")) { tool_export_logs(); ui::toast("exporting logs..."); }
   ImGui::TextWrapped("Diagnostics dir: %s", diag::dir().c_str());
   ImGui::Separator();
-  ImGui::TextDisabled("libtool phase 1 - frida-gum embedded, no root/server/gadget.");
-  ImGui::TextDisabled("Smali live edit: phase 2 (see README roadmap).");
+  ImGui::TextDisabled("libtool - frida-gum embedded in the app, no root, no server, no gadget.");
+  ImGui::TextDisabled("The app only sees this overlay through its own process: nothing leaves the device.");
 }
-static void tabPatches(){
+
+void patchEditor(PatchRec& p) {
+  if (p.isField) {
+    ImGui::TextUnformatted("value");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputText("##value", &p.value);
+    ImGui::Checkbox("lock (re-apply every second)", &p.lock);
+    if (ImGui::Button("Apply##field")) post(patchJson(p));
+    return;
+  }
+  argEditor(p.ed, EditorCtx{0, "pp", std::string(), p.id}, true);
+  if (p.retType != "void") {
+    bool ron = jx::str(p.ret, "k", "skip") != "skip";
+    if (ImGui::Checkbox(ArgEditor::isText(p.retType) ? "patch return value" : "return null", &ron))
+      p.ret = ron ? ArgEditor::base(p.retType) : json{{"k", "skip"}};
+    if (ron && ArgEditor::isText(p.retType)) {
+      std::string v = jx::str(p.ret, "v");
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      if (ImGui::InputText("##ret", &v)) { p.ret["k"] = ArgEditor::isStringType(p.retType) ? "str" : "prim"; p.ret["v"] = v; }
+    }
+  }
+  if (ImGui::Button("Apply##method")) post(patchJson(p));
+}
+
+void tabPatches() {
   std::vector<std::string> del;
-  std::map<std::string,std::vector<std::string>> byCls;
-  for(auto& [id,p]:G.patches) byCls[p.cls].push_back(id);
-  for(auto& [cls,ids]:byCls){
-    if(!ImGui::TreeNode(cls.c_str())) continue;
-    for(auto& id:ids){
-      PatchRec p=G.patches[id];
+  std::map<std::string, std::vector<std::string>> byCls;
+  for (const auto& kv : G.patches) byCls[kv.second.cls].push_back(kv.first);
+  for (auto& group : byCls) {
+    if (!ImGui::TreeNode(group.first.c_str())) continue;
+    for (const std::string& id : group.second) {
+      PatchRec& p = G.patches[id];
       ImGui::PushID(id.c_str());
-      bool en=p.enabled;
-      if(ImGui::Checkbox(("##en"+id).c_str(),&en)){ p.enabled=en; G.patches[id]=p;
-        bridge::post({{"t","patch"},{"rec",patchJson(p)}}); }
+      bool en = p.enabled;
+      if (ImGui::Checkbox("##en", &en)) { p.enabled = en; post(patchJson(p)); }
       ImGui::SameLine();
-      bool open=ImGui::TreeNode((p.member+(p.isField?" [field]":" [method]")).c_str());
-      ImGui::SameLine(); if(ImGui::SmallButton("delete")){
-        bridge::post({{"t","patchDel"},{"id",id}}); del.push_back(id); if(open) ImGui::TreePop(); ImGui::PopID(); continue; }
-      if(open){
-        if(p.isField){
-          std::string v=p.ret.value("v","");
-          if(ImGui::InputText("value",&v)) p.ret["v"]=v;
-          ImGui::Checkbox("lock (re-apply 1s poll)",&p.lock);
-          if(ImGui::Button("Apply")){ p.ret["k"]=ArgEditor::isText(p.type)?"prim":"str";
-            G.patches[id]=p; bridge::post({{"t","patch"},{"rec",patchJson(p)}}); }
-        }else{
-          ArgEditor ed; ed.types=p.params; ed.vals=p.args;
-          argEditor(ed,"pp",0,id,"patch",true);
-          p.args=ed.vals;
-          bool ron=p.ret.value("k","skip")!="skip";
-          if(ImGui::Checkbox("patch return",&ron)) p.ret["k"]=ron?"prim":"skip";
-          if(ron){ std::string v=p.ret.value("v",""); ImGui::SetNextItemWidth(-1);
-            if(ImGui::InputText("ret",&v)){ p.ret["v"]=v; p.ret["k"]=ArgEditor::isText(p.retType)?"prim":"str"; } }
-          if(ImGui::Button("Apply")){ G.patches[id]=p; bridge::post({{"t","patch"},{"rec",patchJson(p)}}); }
-        }
-        ImGui::TreePop();
+      const bool open = ImGui::TreeNode((p.member + (p.isField ? " [field]" : " [method]")).c_str());
+      ImGui::SameLine();
+      if (ImGui::SmallButton("delete")) {
+        post(json{{"t", "patchDel"}, {"id", id}});
+        del.push_back(id);
+        if (open) ImGui::TreePop();
+        ImGui::PopID();
+        continue;
       }
+      if (open) { patchEditor(p); ImGui::TreePop(); }
       ImGui::PopID();
     }
     ImGui::TreePop();
   }
-  for(auto& d:del) G.patches.erase(d);
-  if(G.patches.empty()) ImGui::TextDisabled("No patches. Register from Classes tab.");
+  for (const auto& d : del) G.patches.erase(d);
+  if (G.patches.empty()) ImGui::TextDisabled("No patches. Register them from the Classes tab.");
 }
-static json patchJson(const PatchRec& p){
-  return json{{"id",p.id},{"cls",p.cls},{"member",p.member},{"isField",p.isField},{"enabled",p.enabled},
-              {"ov",p.ov},{"args",p.args},{"ret",p.ret},{"lock",p.lock},{"type",p.type},{"retType",p.retType}};
-}
-static json hookJson(const HookRec& h){
-  return json{{"id",h.id},{"cls",h.cls},{"name",h.name},{"ov",h.ov},{"mode",h.mode},
-              {"code",h.code},{"enabled",h.enabled},{"ret",h.ret}};
-}
-static void tabHooks(){
+
+void tabHooks() {
   std::vector<std::string> del;
-  for(auto& [id,h0]:G.hooks){
-    HookRec h=h0; ImGui::PushID(id.c_str());
-    bool en=h.enabled;
-    if(ImGui::Checkbox("##en",&en)){ h.enabled=en; G.hooks[id]=h; bridge::post({{"t","hook"},{"rec",hookJson(h)}}); }
+  for (auto& kv : G.hooks) {
+    HookRec& h = kv.second;
+    ImGui::PushID(kv.first.c_str());
+    bool en = h.enabled;
+    if (ImGui::Checkbox("##en", &en)) { h.enabled = en; post(hookJson(h)); }
     ImGui::SameLine();
-    bool open=ImGui::TreeNode((h.cls+"::"+h.name).c_str());
-    ImGui::SameLine(); if(ImGui::SmallButton("delete")){
-      bridge::post({{"t","hookDel"},{"id",id}}); del.push_back(id); if(open)ImGui::TreePop(); ImGui::PopID(); continue; }
-    if(open){
-      int mode=h.mode=="java"?0:(h.mode=="smali"?1:2);
-      ImGui::Combo("mode",&mode,"Java (JS)\0Smali (phase 2)\0Noop\0");
-      h.mode=mode==0?"java":(mode==1?"smali":"noop");
-      if(h.mode=="java"){
-        ImGui::InputTextMultiline("##code",&h.code,ImVec2(-1,220));
-      }else if(h.mode=="smali"){
-        ImGui::TextWrapped("Smali live editing needs the embedded assembler module (phase 2). Use Java (JS) or Noop for now.");
-      }else ImGui::TextDisabled("Returns default value for return type; body skipped.");
-      if(ImGui::Button("Apply")){ G.hooks[id]=h; bridge::post({{"t","hook"},{"rec",hookJson(h)}}); }
+    const bool open = ImGui::TreeNode((windowTitle(h.cls, 0) + "." + h.name).c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("delete")) {
+      post(json{{"t", "hookDel"}, {"id", kv.first}});
+      del.push_back(kv.first);
+      if (open) ImGui::TreePop();
+      ImGui::PopID();
+      continue;
+    }
+    if (open) {
+      int mode = h.mode == "noop" ? 1 : 0;
+      if (ImGui::Combo("mode", &mode, "Java (JS)\0Noop\0")) h.mode = mode == 1 ? "noop" : "java";
+      if (h.mode == "java") ImGui::InputTextMultiline("##code", &h.code, ImVec2(-FLT_MIN, H(12)));
+      else ImGui::TextDisabled("Returns the default value of the return type; the body is skipped.");
+      if (ImGui::Button("Apply##hook")) post(hookJson(h));
       ImGui::TreePop();
     }
     ImGui::PopID();
   }
-  for(auto& d:del) G.hooks.erase(d);
-  if(G.hooks.empty()) ImGui::TextDisabled("No hooks. Register from Classes tab.");
+  for (const auto& d : del) G.hooks.erase(d);
+  if (G.hooks.empty()) ImGui::TextDisabled("No hooks. Register them from the Classes tab.");
 }
-static void tabTrackers(){
+
+void tabTrackers() {
   std::vector<std::string> del;
-  for(auto& [id,t0]:G.tracks){
-    TrackRec t=t0; ImGui::PushID(id.c_str());
-    bool en=t.enabled;
-    if(ImGui::Checkbox("##en",&en)){ t.enabled=en; G.tracks[id]=t;
-      bridge::post({{"t","track"},{"id",id},{"cls",t.cls},{"member",t.member},{"isField",t.isField},{"on",en}}); }
+  for (auto& kv : G.tracks) {
+    TrackRec& t = kv.second;
+    ImGui::PushID(kv.first.c_str());
+    bool en = t.enabled;
+    if (ImGui::Checkbox("##en", &en)) { t.enabled = en; post(trackJson(t, en)); }
     ImGui::SameLine();
-    bool open=ImGui::TreeNode((t.cls+"::"+t.member).c_str());
-    ImGui::SameLine(); if(ImGui::SmallButton("clear")) G.tracks[id].log.clear();
-    ImGui::SameLine(); if(ImGui::SmallButton("delete")){
-      bridge::post({{"t","trackDel"},{"id",id},{"cls",t.cls},{"member",t.member},{"isField",t.isField}});
-      del.push_back(id); if(open)ImGui::TreePop(); ImGui::PopID(); continue; }
-    if(open){
-      if(t.isField) ImGui::TextDisabled("field track = value-change watch (1s poll)");
-      ImGui::BeginChild("##tl",ImVec2(-1,240),true);
-      for(auto& e:G.tracks[id].log){ ImGui::TextWrapped("%s",e.text.c_str()); drawStack(e.stack); }
-      ImGui::EndChild(); ImGui::TreePop();
+    const bool open = ImGui::TreeNode((windowTitle(t.cls, 0) + "." + t.member).c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("clear")) t.log.clear();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("delete")) {
+      post(json{{"t", "trackDel"}, {"id", kv.first}});
+      del.push_back(kv.first);
+      if (open) ImGui::TreePop();
+      ImGui::PopID();
+      continue;
+    }
+    if (open) {
+      if (t.isField) ImGui::TextDisabled("field track = value change watch (polled every second)");
+      drawLog("##tl", t.log, LogKind::Track, H(12));
+      ImGui::TreePop();
     }
     ImGui::PopID();
   }
-  for(auto& d:del) G.tracks.erase(d);
-  if(G.tracks.empty()) ImGui::TextDisabled("No trackers. Register from Classes tab.");
+  for (const auto& d : del) G.tracks.erase(d);
+  if (G.tracks.empty()) ImGui::TextDisabled("No trackers. Register them from the Classes tab.");
 }
-static void tabDumper(){
-  if(ImGui::Button("Scan memory & dump all loaded DEX")) bridge::post({{"t","dump"}});
-  ImGui::TextWrapped("Dumps go to: %s (and Downloads if enabled in Settings)",G.cfg.dir.c_str());
-  for(auto& [p,n]:G.dumped) ImGui::TextWrapped("%s  (%lld bytes)",p.c_str(),n);
+
+void tabDumper() {
+  if (G.dumping) ImGui::BeginDisabled();
+  if (ImGui::Button(G.dumping ? "Scanning memory..." : "Scan memory & dump all loaded DEX")) post(json{{"t", "dump"}});
+  if (G.dumping) ImGui::EndDisabled();
+  ImGui::TextWrapped("Dumps are written to %s/dex%s", G.cfg.dir.empty() ? diag::dir().c_str() : G.cfg.dir.c_str(),
+                     G.cfg.publishDownloads ? " and copied to Downloads" : "");
+  for (const auto& d : G.dumped) ImGui::TextWrapped("%s  (%lld bytes)", d.first.c_str(), d.second);
 }
-static void tabRecorder(){
-  ImGui::SetNextItemWidth(-1); ImGui::InputText("scope prefix",G.recScope,sizeof G.recScope);
-  if(!G.recorderOn){ if(ImGui::Button("Start")){ G.recorderOn=true;
-    bridge::post({{"t","record"},{"on",true},{"scope",G.recScope}}); } }
-  else { if(ImGui::Button("Stop")){ G.recorderOn=false; bridge::post({{"t","record"},{"on",false}}); } }
-  ImGui::SameLine(); if(ImGui::Button("Clear")) G.recordLog.clear();
-  ImGui::TextDisabled("Hooks all methods of classes under scope (capped). Fields not recorded in phase 1.");
-  drawLog(G.recordLog,true);
-}
-static void tabMonitor(){
-  if(!G.monitorOn){ if(ImGui::Button("Start")){ G.monitorOn=true; bridge::post({{"t","monitor"},{"on",true}}); } }
-  else { if(ImGui::Button("Stop")){ G.monitorOn=false; bridge::post({{"t","monitor"},{"on",false}}); } }
-  ImGui::SameLine(); if(ImGui::Button("Clear")) G.monitorLog.clear();
-  ImGui::TextDisabled("SSL_read/SSL_write plaintext + URL opens, with Java caller stack when available.");
-  ImGui::BeginChild("##ml",ImVec2(-1,260),true);
-  for(int i=0;i<(int)G.monitorLog.size();i++){
-    auto& e=G.monitorLog[i];
-    if(ImGui::Selectable(e.text.c_str())) G.monitorDetail=i;
+
+void tabRecorder() {
+  ImGui::TextUnformatted("scope prefix (your package, at least 3 characters)");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputText("##scope", G.recScope, sizeof G.recScope);
+  if (!G.recorderOn) {
+    if (ImGui::Button("Start")) post(json{{"t", "record"}, {"on", true}, {"scope", G.recScope}});
+  } else if (ImGui::Button("Stop")) {
+    post(json{{"t", "record"}, {"on", false}});
   }
-  ImGui::EndChild();
-  if(G.monitorDetail>=0&&G.monitorDetail<(int)G.monitorLog.size()){
-    bool mopen=true;
-    ImGui::SetNextWindowSize(ImVec2(430,330),ImGuiCond_FirstUseEver);
-    if(ImGui::Begin("Traffic detail",&mopen)){
-      auto& e=G.monitorLog[G.monitorDetail];
-      ImGui::TextWrapped("%s",e.raw.value("preview","").c_str());
-      ImGui::Separator(); drawStack(e.stack);
-      if(ImGui::Button("Close")) mopen=false;
-    }
-    ImGui::End();
-    if(!mopen) G.monitorDetail=-1;
+  ImGui::SameLine();
+  if (ImGui::Button("Clear")) G.recordLog.clear();
+  ImGui::SameLine();
+  ImGui::TextDisabled("%s", G.recorderOn ? "recording" : "stopped");
+  ImGui::TextDisabled("Hooks the methods of loaded classes under the scope (capped). Tap a line to open the class.");
+  drawLog("##log", G.recordLog, LogKind::Record, H(14));
+}
+
+void tabMonitor() {
+  if (!G.monitorOn) {
+    if (ImGui::Button("Start")) post(json{{"t", "monitor"}, {"on", true}});
+  } else if (ImGui::Button("Stop")) {
+    post(json{{"t", "monitor"}, {"on", false}});
   }
+  ImGui::SameLine();
+  if (ImGui::Button("Clear")) G.monitorLog.clear();
+  ImGui::SameLine();
+  ImGui::TextDisabled("%s", G.monitorOn ? "monitoring" : "stopped");
+  ImGui::TextDisabled("TLS plaintext (libraries exporting SSL_read/SSL_write) and URL opens, with the Java caller stack.");
+  drawLog("##ml", G.monitorLog, LogKind::Monitor, H(16));
 }
-static void tabScript(){
-  ImGui::InputTextMultiline("##src",G.scriptBuf,sizeof G.scriptBuf,ImVec2(-1,ImGui::GetContentRegionAvail().y*0.5f));
-  if(ImGui::Button("Run")) bridge::post({{"t","eval"},{"code",G.scriptBuf}});
-  ImGui::SameLine(); if(ImGui::Button("Clear log")) G.scriptLog.clear();
-  ImGui::TextDisabled("Frida JS (Java, Interceptor, Memory...). console.log below.");
-  drawLog(G.scriptLog,false);
+
+void tabScript() {
+  ImGui::InputTextMultiline("##src", G.scriptBuf, sizeof G.scriptBuf, ImVec2(-FLT_MIN, std::max(H(6), ImGui::GetContentRegionAvail().y * 0.45f)));
+  if (ImGui::Button("Run")) post(json{{"t", "eval"}, {"code", G.scriptBuf}});
+  ImGui::SameLine();
+  if (ImGui::Button("Clear log")) G.scriptLog.clear();
+  ImGui::TextDisabled("Frida JS (Java, Interceptor, Memory...). console.log and results appear below.");
+  drawLog("##log", G.scriptLog, LogKind::Script, H(10));
 }
-// ---------------- classes tab ----------------
-static void memberPanels(ClassWindow& w,const MethodInfo& m,const std::string& key){
-  MemberUI& mu=w.mu[key];
-  auto toggle=[&](const char* l,bool& b){ if(ImGui::SmallButton(l)) b=!b; ImGui::SameLine(); };
-  toggle("Call",mu.call); toggle("Patch",mu.patch); toggle("Track",mu.track); toggle("Hook",mu.hook);
+
+// ---------------------------------------------------------------------- class browser
+void memberPanels(ClassWindow& w, const MethodInfo& m) {
+  MemberUI& mu = w.mu[m.key];
+  if (!mu.argsInit) {
+    mu.callArgs.init(m.p, false);
+    mu.patchArgs.init(m.p, true);
+    mu.argsInit = true;
+  }
+  auto toggle = [&](const char* label, bool& b) {
+    const bool was = b;
+    if (was) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+    if (ImGui::SmallButton(label)) b = !b;
+    if (was) ImGui::PopStyleColor();
+    ImGui::SameLine();
+  };
+  toggle("Call", mu.call);
+  toggle("Patch", mu.patch);
+  toggle("Track", mu.track);
+  toggle("Hook", mu.hook);
   ImGui::NewLine();
-  if(mu.call){
-    if(mu.callArgs.types.empty()) mu.callArgs.init(m.p,false);
-    argEditor(mu.callArgs,"ca",w.id,key,"call",false);
-    if(ImGui::Button("Call")){
-      bridge::post({{"t","call"},{"id",req()},{"cls",w.cls},{"name",m.n},{"ov",m.ov},
-        {"h",w.handle},{"args",mu.callArgs.vals},
-        {"ctx",{{"w",w.id},{"k","call"},{"m",key}}}});
+
+  if (mu.call) {
+    ImGui::SeparatorText("call");
+    argEditor(mu.callArgs, EditorCtx{w.id, "call", m.key, std::string()}, false);
+    if (ImGui::Button("Call now")) {
+      mu.calling = true;
+      post(json{{"t", "call"}, {"cls", w.cls}, {"name", m.n}, {"ov", m.ov}, {"key", m.key}, {"h", w.handle},
+                {"args", mu.callArgs.vals}, {"ctx", {{"w", w.id}, {"k", "call"}, {"m", m.key}}}});
     }
-    ImGui::TextWrapped("%s",G.callResults.count(key)?G.callResults[key].c_str():mu.callResult.c_str());
-    for(auto& e:mu.callLog) ImGui::TextDisabled("%s",e.text.c_str());
+    if (mu.calling) ImGui::TextDisabled("calling...");
+    else if (!mu.callResult.empty()) ImGui::TextWrapped("%s", mu.callResult.c_str());
+    if (!mu.callResult.empty() && ImGui::SmallButton("copy result")) copyText(mu.callResult);
+    for (const auto& e : mu.callLog) ImGui::TextDisabled("%s", e.text.c_str());
   }
-  if(mu.patch){
-    if(mu.patchArgs.types.empty()) mu.patchArgs.init(m.p,true);
-    argEditor(mu.patchArgs,"pa",w.id,key,"patch",true);
-    bool ron=mu.patchRet.value("k","skip")!="skip";
-    if(ImGui::Checkbox("patch return",&ron)) mu.patchRet["k"]=ron?"prim":"skip";
-    if(ron){ std::string v=mu.patchRet.value("v",""); ImGui::SetNextItemWidth(-1);
-      if(ImGui::InputText("ret",&v)){ mu.patchRet["v"]=v;
-        mu.patchRet["k"]=ArgEditor::isText(m.ret)?"prim":"str"; } }
-    if(ImGui::Button("Register patch")){
-      PatchRec p; p.id=key; p.cls=w.cls; p.member=m.n; p.ov=m.ov; p.params=m.p;
-      p.args=mu.patchArgs.vals; p.ret=mu.patchRet; p.retType=m.ret;
-      G.patches[key]=p; bridge::post({{"t","patch"},{"rec",patchJson(p)}}); toast("patch registered");
+  if (mu.patch) {
+    ImGui::SeparatorText("patch");
+    argEditor(mu.patchArgs, EditorCtx{w.id, "patch", m.key, std::string()}, true);
+    if (m.ret != "void") {
+      bool ron = jx::str(mu.patchRet, "k", "skip") != "skip";
+      if (ImGui::Checkbox(ArgEditor::isText(m.ret) ? "patch return value" : "return null", &ron))
+        mu.patchRet = ron ? ArgEditor::base(m.ret) : json{{"k", "skip"}};
+      if (ron && ArgEditor::isText(m.ret)) {
+        std::string v = jx::str(mu.patchRet, "v");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::InputText("##ret", &v)) { mu.patchRet["k"] = ArgEditor::isStringType(m.ret) ? "str" : "prim"; mu.patchRet["v"] = v; }
+      }
+    }
+    if (ImGui::Button("Register patch")) {
+      PatchRec p;
+      p.id = m.key; p.cls = w.cls; p.member = m.n; p.ov = m.ov; p.params = m.p; p.retType = m.ret;
+      p.ed = mu.patchArgs;
+      p.ret = mu.patchRet;
+      post(patchJson(p));
+      G.patches[m.key] = std::move(p);
+      ui::toast("patch registered");
     }
   }
-  if(mu.track){
-    bool on=G.tracks.count(key)&&G.tracks[key].enabled;
-    if(ImGui::Checkbox("track on/off",&on)){
-      if(on){ TrackRec t; t.id=key; t.cls=w.cls; t.member=m.n; G.tracks[key]=t; }
-      bridge::post({{"t","track"},{"id",key},{"cls",w.cls},{"member",m.n},{"ov",m.ov},{"isField",false},{"on",on}});
-      if(!on) G.tracks.erase(key);
+  if (mu.track) {
+    ImGui::SeparatorText("track");
+    auto it = G.tracks.find(m.key);
+    bool on = it != G.tracks.end() && it->second.enabled;
+    if (ImGui::Checkbox("track calls", &on)) {
+      if (it == G.tracks.end()) {
+        TrackRec t;
+        t.id = m.key; t.cls = w.cls; t.member = m.n; t.ov = m.ov; t.nargs = (int)m.p.size();
+        it = G.tracks.emplace(m.key, std::move(t)).first;
+      }
+      it->second.enabled = on;
+      post(trackJson(it->second, on));
     }
-    ImGui::TextDisabled("Logs appear in Trackers tab.");
+    ImGui::TextDisabled("Logs appear in the Trackers tab.");
   }
-  if(mu.hook){
-    if(mu.hookCode.empty()) mu.hookCode=hookTemplate(m);
-    int mode=mu.hookMode=="java"?0:(mu.hookMode=="smali"?1:2);
-    ImGui::Combo("mode",&mode,"Java (JS)\0Smali (phase 2)\0Noop\0");
-    mu.hookMode=mode==0?"java":(mode==1?"smali":"noop");
-    if(mu.hookMode=="java") ImGui::InputTextMultiline("##hc",&mu.hookCode,ImVec2(-1,180));
-    if(mu.hookMode=="smali") ImGui::TextWrapped("Phase 2: embedded smali assembler. Use Java (JS)/Noop.");
-    if(ImGui::Button("Apply hook")){
-      HookRec h; h.id=key; h.cls=w.cls; h.name=m.n; h.ov=m.ov; h.mode=mu.hookMode;
-      h.code=mu.hookCode; h.ret=m.ret; h.params=m.p;
-      G.hooks[key]=h; bridge::post({{"t","hook"},{"rec",hookJson(h)}}); toast("hook applied");
+  if (mu.hook) {
+    ImGui::SeparatorText("hook");
+    if (!mu.hookInit) { mu.hookCode = hookTemplate(m); mu.hookInit = true; }
+    int mode = mu.hookMode == "noop" ? 1 : 0;
+    if (ImGui::Combo("mode", &mode, "Java (JS)\0Noop\0")) mu.hookMode = mode == 1 ? "noop" : "java";
+    if (mu.hookMode == "java") ImGui::InputTextMultiline("##hc", &mu.hookCode, ImVec2(-FLT_MIN, H(9)));
+    if (ImGui::Button("Apply hook")) {
+      HookRec h;
+      h.id = m.key; h.cls = w.cls; h.name = m.n; h.ov = m.ov; h.mode = mu.hookMode; h.code = mu.hookCode;
+      h.retType = m.ret; h.params = m.p;
+      post(hookJson(h));
+      G.hooks[m.key] = std::move(h);
+      ui::toast("hook applied");
     }
   }
 }
-static void fieldPanel(ClassWindow& w,const FieldInfo& f,const std::string& key){
-  MemberUI& mu=w.mu[key];
-  std::string cur=(w.handle||f.st)?(mu.fieldVal.empty()?f.v:mu.fieldVal):"(needs instance)";
-  ImGui::Text("current: %s",cur.c_str());
-  if((w.handle||f.st)&&ImGui::Button("Read"))
-    bridge::post({{"t","fieldGet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},
-      {"ctx",{{"w",w.id},{"k","field"},{"m",key}}}});
-  ImGui::SetNextItemWidth(-1); ImGui::InputText("value",&mu.fieldVal);
-  if(ImGui::Button("Set"))
-    bridge::post({{"t","fieldSet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},{"val",mu.fieldVal}});
-  ImGui::SameLine();
-  if(ImGui::Button("Patch")){
-    PatchRec p; p.id=key; p.cls=w.cls; p.member=f.n; p.isField=true; p.type=f.t;
-    p.ret=json{{"k","prim"},{"v",mu.fieldVal}}; p.lock=mu.fieldLock; p.enabled=true;
-    G.patches[key]=p; bridge::post({{"t","patch"},{"rec",patchJson(p)}});
+
+void fieldPanel(ClassWindow& w, const FieldInfo& f) {
+  MemberUI& mu = w.mu[f.key];
+  const bool access = w.handle != 0 || f.st;
+  ImGui::Text("current: %s", access ? mu.fieldCur.c_str() : "(needs instance)");
+  if (access && ImGui::Button("Read")) {
+    post(json{{"t", "fieldGet"}, {"cls", w.cls}, {"name", f.n}, {"h", w.handle}, {"type", f.t},
+              {"ctx", {{"w", w.id}, {"k", "field"}, {"m", f.key}}}});
   }
-  ImGui::Checkbox("lock (poll)",&mu.fieldLock);
-  bool tr=G.tracks.count(key)&&G.tracks[key].enabled;
-  if(ImGui::Checkbox("track changes",&tr)){
-    if(tr){ TrackRec t; t.id=key; t.cls=w.cls; t.member=f.n; t.isField=true; G.tracks[key]=t; }
-    else G.tracks.erase(key);
-    bridge::post({{"t","track"},{"id",key},{"cls",w.cls},{"member",f.n},{"isField",true},{"on",tr}});
+  ImGui::TextUnformatted("value");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (ImGui::InputText("##v", &mu.fieldEdit)) mu.fieldDirty = true;
+  if (ImGui::Button("Set")) {
+    post(json{{"t", "fieldSet"}, {"cls", w.cls}, {"name", f.n}, {"h", w.handle}, {"type", f.t}, {"val", mu.fieldEdit}});
+    mu.fieldDirty = false;
   }
-}
-static void instanceWindow(ClassWindow& w){
-  ImGui::TextColored(ImColor(IM_COL32(120,220,255,255)),"INSTANCE #%lld",(long long)w.handle);
-  ImGui::SameLine();
-  if(ImGui::SmallButton("Refresh"))
-    bridge::post({{"t","info"},{"id",req()},{"cls",w.cls},{"h",w.handle},{"ctx",{{"w",w.id},{"k","info"}}}});
-  ImGui::TextDisabled("%s",w.cls.c_str());
-  ImGui::Separator();
-  ImGui::BeginChild("##ifields",ImVec2(-1,ImGui::GetContentRegionAvail().y*0.62f),true);
-  for(auto& f:w.fields){
-    if(f.st) continue;
-    std::string key=w.cls+"::"+f.n;
-    MemberUI& mu=w.mu[key];
-    if(mu.fieldVal.empty()) mu.fieldVal=f.v;
-    ImGui::PushID(key.c_str());
-    ImGui::TextColored(ImColor(typeCol(f.t)),"%s",f.t.c_str()); ImGui::SameLine();
-    ImGui::TextUnformatted(f.n.c_str());
-    ImGui::SetNextItemWidth(-80);
-    ImGui::InputText("##v",&mu.fieldVal);
+  if (f.st && ArgEditor::isText(f.t)) {                // field patch / track work on static fields
     ImGui::SameLine();
-    if(ImGui::SmallButton("Save")){
-      bridge::post({{"t","fieldSet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},{"val",mu.fieldVal}});
-      bridge::post({{"t","fieldGet"},{"cls",w.cls},{"name",f.n},{"h",w.handle},{"type",f.t},
-                    {"ctx",{{"w",w.id},{"k","field"},{"m",key}}}});
+    if (ImGui::Button("Patch")) {
+      PatchRec p;
+      p.id = f.key; p.cls = w.cls; p.member = f.n; p.isField = true; p.type = f.t; p.value = mu.fieldEdit; p.lock = mu.fieldLock;
+      post(patchJson(p));
+      G.patches[f.key] = std::move(p);
+      ui::toast("field patch registered");
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("lock", &mu.fieldLock);
+    auto it = G.tracks.find(f.key);
+    bool tr = it != G.tracks.end() && it->second.enabled;
+    if (ImGui::Checkbox("track changes", &tr)) {
+      if (it == G.tracks.end()) {
+        TrackRec t;
+        t.id = f.key; t.cls = w.cls; t.member = f.n; t.isField = true;
+        it = G.tracks.emplace(f.key, std::move(t)).first;
+      }
+      it->second.enabled = tr;
+      post(trackJson(it->second, tr));
+    }
+  } else if (!f.st) {
+    ImGui::TextDisabled("patch / track: static fields only");
+  }
+}
+
+void instanceWindow(ClassWindow& w) {
+  ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(IM_COL32(120, 220, 255, 255)), "INSTANCE #%lld", w.handle);
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Refresh")) requestInfo(w);
+  ImGui::TextDisabled("%s", w.cls.c_str());
+  ImGui::Separator();
+  ImGui::BeginChild("##ifields", ImVec2(-FLT_MIN, ImGui::GetContentRegionAvail().y * 0.55f), true);
+  for (const auto& f : w.fields) {
+    if (f.st) continue;
+    MemberUI& mu = w.mu[f.key];
+    ImGui::PushID(f.key.c_str());
+    typeText(f.t);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(f.n.c_str());
+    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Save").x - ImGui::GetStyle().FramePadding.x * 4.0f - ImGui::GetStyle().ItemSpacing.x);
+    if (ImGui::InputText("##v", &mu.fieldEdit)) mu.fieldDirty = true;
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Save")) {
+      post(json{{"t", "fieldSet"}, {"cls", w.cls}, {"name", f.n}, {"h", w.handle}, {"type", f.t}, {"val", mu.fieldEdit}});
+      post(json{{"t", "fieldGet"}, {"cls", w.cls}, {"name", f.n}, {"h", w.handle}, {"type", f.t},
+                {"ctx", {{"w", w.id}, {"k", "field"}, {"m", f.key}}}});
+      mu.fieldDirty = false;
     }
     ImGui::PopID();
   }
   ImGui::EndChild();
-  if(ImGui::CollapsingHeader("Methods")){
-    for(auto& m:w.methods){
-      std::string key=w.cls+"::"+m.n+"#"+std::to_string(m.ov);
-      ImGui::PushID(key.c_str());
-      ImGui::TextColored(ImColor(typeCol(m.ret)),"%s",m.ret.c_str()); ImGui::SameLine();
-      bool open=ImGui::TreeNode(sigOf(m).c_str());
-      if(open){ memberPanels(w,m,key); ImGui::TreePop(); }
+  if (ImGui::CollapsingHeader("Methods")) {
+    for (const auto& m : w.methods) {
+      ImGui::PushID(m.key.c_str());
+      typeText(m.ret);
+      ImGui::SameLine();
+      if (ImGui::TreeNode(m.sig.c_str())) { memberPanels(w, m); ImGui::TreePop(); }
       ImGui::PopID();
     }
   }
 }
-static void classWindow(ClassWindow& w){
-  if(!w.loaded){ ImGui::TextDisabled("loading..."); return; }
-            if(w.handle!=0){ instanceWindow(w); return; }
-  ImGui::SetNextItemWidth(-1); ImGui::InputText("filter members",w.mfilter,sizeof w.mfilter);
-  if(ImGui::Button("Instances")) w.instPanel=!w.instPanel;
-  ImGui::SameLine(); if(ImGui::SmallButton("close window")) w.open=false;
-  if(w.instPanel){
-    ImGui::BeginChild("##inst",ImVec2(-1,230),true);
-    if(ImGui::Button("Find")) bridge::post({{"t","inst"},{"id",req()},{"cls",w.cls},
-      {"ctx",{{"w",w.id},{"k","find"}}}});
-    ImGui::SameLine(); if(ImGui::Button("Create")) w.creating=!w.creating;
-    if(w.creating&&!w.ctors.empty()){
-      std::vector<std::string> labels;
-      for(auto& c:w.ctors){ std::string s="("; for(auto& t:c.get<std::vector<std::string>>()) s+=t+" "; s+=")"; labels.push_back(s); }
-      std::vector<const char*> ptrs; for(auto& l:labels) ptrs.push_back(l.c_str());
-      if(ImGui::Combo("constructor",&w.ctorSel,ptrs.data(),(int)ptrs.size())){
-        w.ctorArgs.init(w.ctors[w.ctorSel].get<std::vector<std::string>>(),false); }
-      argEditor(w.ctorArgs,"ct",w.id,"","ctor",false);
-      if(ImGui::Button("Create instance"))
-        bridge::post({{"t","create"},{"id",req()},{"cls",w.cls},{"sel",w.ctorSel},{"args",w.ctorArgs.vals},
-          {"ctx",{{"w",w.id},{"k","create"}}}});
-    }
-    for(auto& in:w.instances){
-      std::string l=in.label+" ##"+std::to_string(in.h);
-      if(ImGui::Selectable(l.c_str())) openClass(w.cls,in.h);
-    }
-    ImGui::EndChild();
+
+void instancesPanel(ClassWindow& w) {
+  ImGui::BeginChild("##inst", ImVec2(-FLT_MIN, H(13)), true);
+  if (ImGui::Button("Find")) {
+    w.findBusy = true;
+    post(json{{"t", "inst"}, {"cls", w.cls}, {"ctx", {{"w", w.id}, {"k", "find"}}}});
   }
-  std::string fl=w.mfilter;
-  if(ImGui::CollapsingHeader("Fields",ImGuiTreeNodeFlags_DefaultOpen)){
-    for(auto& f:w.fields){
-      if(!fl.empty()&&f.n.find(fl)==std::string::npos) continue;
-      std::string key=w.cls+"::"+f.n;
-      ImGui::PushID(key.c_str());
-      ImGui::TextColored(ImColor(typeCol(f.t)),"%s",f.t.c_str()); ImGui::SameLine();
-      bool open=ImGui::TreeNode((f.mods+" "+f.n).c_str());
-      if(open){ fieldPanel(w,f,key); ImGui::TreePop(); }
-      ImGui::PopID();
+  ImGui::SameLine();
+  if (ImGui::Button("Create...")) w.creating = !w.creating;
+  if (w.findBusy) { ImGui::SameLine(); ImGui::TextDisabled("searching the heap..."); }
+  if (w.creating) {
+    if (w.ctors.empty()) {
+      ImGui::TextDisabled("no constructors (interface / abstract?)");
+    } else {
+      std::vector<const char*> labels;
+      for (const auto& c : w.ctors) labels.push_back(c.label.c_str());
+      if (ImGui::Combo("constructor", &w.ctorSel, labels.data(), (int)labels.size()))
+        w.ctorArgs.init(w.ctors[w.ctorSel].p, false);
+      argEditor(w.ctorArgs, EditorCtx{w.id, "ctor", std::string(), std::string()}, false);
+      const CtorInfo& ci = w.ctors[w.ctorSel];
+      if (ci.ov < 0) ImGui::TextDisabled("this constructor cannot be addressed - use default args");
+      else if (ImGui::Button("Create instance")) {
+        post(json{{"t", "create"}, {"cls", w.cls}, {"sel", ci.ov}, {"defaults", false}, {"args", w.ctorArgs.vals},
+                  {"ctx", {{"w", w.id}, {"k", "create"}}}});
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Create (default args)")) {
+        post(json{{"t", "create"}, {"cls", w.cls}, {"sel", -1}, {"defaults", true}, {"args", json::array()},
+                  {"ctx", {{"w", w.id}, {"k", "create"}}}});
+      }
     }
   }
-  if(ImGui::CollapsingHeader("Methods",ImGuiTreeNodeFlags_DefaultOpen)){
-    for(auto& m:w.methods){
-      if(!fl.empty()&&m.n.find(fl)==std::string::npos) continue;
-      std::string key=w.cls+"::"+m.n+"#"+std::to_string(m.ov);
-      ImGui::PushID(key.c_str());
-      ImGui::TextColored(ImColor(typeCol(m.ret)),"%s",m.ret.c_str()); ImGui::SameLine();
-      bool open=ImGui::TreeNode(sigOf(m).c_str());
-      if(open){ ImGui::TextDisabled("%s",m.mods.c_str()); memberPanels(w,m,key); ImGui::TreePop(); }
-      ImGui::PopID();
-    }
+  for (size_t i = 0; i < w.instances.size(); i++) {
+    ImGui::PushID((int)i);
+    if (ImGui::Selectable(w.instances[i].label.c_str())) ui::openClass(w.cls, w.instances[i].h);
+    ImGui::PopID();
   }
-}
-static void listWindow(ClassWindow& w){
-  ImGui::SetNextItemWidth(-1); ImGui::InputText("filter",w.filter,sizeof w.filter);
-  ImGui::Combo("mode",&w.mode,"Class\0Method\0Field\0");
-  if(w.mode==1) ImGui::Combo("by",&w.sub,"Name\0Return type\0Param type\0");
-  if(w.mode==2) ImGui::Combo("by",&w.sub,"Name\0Type\0");
-  if(ImGui::Button("Search")){ w.searching=true;
-    bridge::post({{"t","enum"},{"id",req()},{"filter",w.filter},{"mode",w.mode},{"sub",w.sub},
-      {"ctx",{{"w",w.id},{"k","list"}}}}); }
-  ImGui::SameLine(); if(ImGui::SmallButton("close window")) w.open=false;
-  if(w.searching) ImGui::TextDisabled("searching...");
-  ImGui::Text("%zu results",(size_t)w.results.size());
-  ImGui::BeginChild("##res",ImVec2(-1,-1),true);
-  for(auto& r:w.results) if(ImGui::Selectable(r.c_str())) openClass(r);
   ImGui::EndChild();
 }
-static void tabClasses(){
-  ImGui::BeginTabBar("##cw");
-  if(ImGui::TabItemButton("+")){ ClassWindow w; w.id=G.nextWin++; G.wins.push_back(w); G.activeWin=w.id; }
-  for(auto& w:G.wins){
-    if(!w.open) continue;
-    std::string lab=w.title+"###w"+std::to_string(w.id);
-    if(ImGui::BeginTabItem(lab.c_str(),&w.open)){
-      G.activeWin=w.id;
-      if(w.isList) listWindow(w); else classWindow(w);
-      ImGui::EndTabItem();
+
+void classWindow(ClassWindow& w) {
+  if (!w.loaded) { ImGui::TextDisabled("loading %s ...", w.cls.c_str()); return; }
+  if (!w.error.empty()) {
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(IM_COL32(255, 120, 120, 255)), "%s", w.error.c_str());
+    if (ImGui::Button("Retry")) { w.loaded = false; requestInfo(w); }
+    ImGui::SameLine();
+    if (ImGui::Button("Close")) w.open = false;
+    return;
+  }
+  if (w.handle != 0) { instanceWindow(w); return; }
+  ImGui::TextDisabled("%s", w.cls.c_str());
+  if (!w.sup.empty()) ImGui::TextDisabled("%s extends %s", w.mods.c_str(), w.sup.c_str());
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputTextWithHint("##mf", "filter members", w.mfilter, sizeof w.mfilter);
+  if (ImGui::Button("Instances")) w.instPanel = !w.instPanel;
+  ImGui::SameLine();
+  if (ImGui::Button("Refresh")) requestInfo(w);
+  ImGui::SameLine();
+  if (ImGui::SmallButton("close window")) w.open = false;
+  if (w.instPanel) instancesPanel(w);
+
+  const std::string fl = lower(w.mfilter);
+  if (ImGui::CollapsingHeader("Fields", ImGuiTreeNodeFlags_DefaultOpen)) {
+    for (const auto& f : w.fields) {
+      if (!fl.empty() && f.ln.find(fl) == std::string::npos) continue;
+      ImGui::PushID(f.key.c_str());
+      typeText(f.t);
+      ImGui::SameLine();
+      if (ImGui::TreeNode((f.mods + " " + f.n).c_str())) { fieldPanel(w, f); ImGui::TreePop(); }
+      ImGui::PopID();
     }
   }
-  ImGui::EndTabBar();
-  G.wins.erase(std::remove_if(G.wins.begin(),G.wins.end(),[](const ClassWindow& w){return !w.open;}),G.wins.end());
-  if(G.wins.empty()){ ClassWindow w; w.id=G.nextWin++; G.wins.push_back(w); }
-}
-// ---------------- frame ----------------
-void draw(){
-  std::lock_guard<std::mutex> lk(G.mtx);
-  flushOpen();
-  ImGuiIO& io=ImGui::GetIO();
-  io.FontGlobalScale=G.cfg.fontScale;
-            g_menuOpen.store(G.menuOpen);
-  static ImVec2 tpos(12,160);
-  ImGui::SetNextWindowPos(tpos,ImGuiCond_Always);
-  ImGui::SetNextWindowBgAlpha(0.0f);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
-  ImGui::Begin("##toggle",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoNav);
-  ImVec2 sz(72,72);
-  ImGui::InvisibleButton("##tgl",sz);
-  static bool pressed=false, dragMode=false; static ImVec2 pressPos, startPos;
-  if(ImGui::IsItemActivated()){ pressed=true; dragMode=false; pressPos=io.MousePos; startPos=tpos; }
-  if(pressed&&ImGui::IsMouseDown(0)){
-    ImVec2 d(io.MousePos.x-pressPos.x, io.MousePos.y-pressPos.y);
-    float dist=fabsf(d.x)+fabsf(d.y);
-    if(dist>8.0f) dragMode=true;
-    if(dragMode){ tpos.x=startPos.x+d.x; tpos.y=startPos.y+d.y; }
+  if (ImGui::CollapsingHeader("Methods", ImGuiTreeNodeFlags_DefaultOpen)) {
+    for (const auto& m : w.methods) {
+      if (!fl.empty() && m.ln.find(fl) == std::string::npos) continue;
+      ImGui::PushID(m.key.c_str());
+      typeText(m.ret);
+      ImGui::SameLine();
+      if (ImGui::TreeNode(m.sig.c_str())) {
+        ImGui::TextDisabled("%s%s", m.mods.c_str(), m.ov < 0 ? "  (not addressable: no patch/hook)" : "");
+        memberPanels(w, m);
+        ImGui::TreePop();
+      }
+      ImGui::PopID();
+    }
   }
-  if(pressed&&ImGui::IsMouseReleased(0)){ pressed=false; if(!dragMode) G.menuOpen=!G.menuOpen; dragMode=false; }
-  ImDrawList* dl=ImGui::GetWindowDrawList();
-  ImVec2 p=ImGui::GetItemRectMin();
-  ImVec2 pmx=ImGui::GetItemRectMax();
-  g_tx0.store(p.x); g_ty0.store(p.y); g_tx1.store(pmx.x); g_ty1.store(pmx.y);
-  ImVec2 c(p.x+sz.x*0.5f,p.y+sz.y*0.5f);
-  float t=(float)ImGui::GetTime();
-  float pulse=0.5f+0.5f*sinf(t*2.5f);
-  float r=30.0f;
-  ImVec2 a(c.x,c.y-r), b(c.x-r*0.87f,c.y+r*0.5f), cc(c.x+r*0.87f,c.y+r*0.5f);
-  dl->AddTriangle(a,b,cc,IM_COL32(0,255,150,(int)(70+120*pulse)),3.0f+2.0f*pulse);
-  dl->AddTriangle(a,b,cc,IM_COL32(0,168,107,255),1.5f);
-  float br=14.0f+2.0f*pulse;
-  dl->AddCircleFilled(c,br+4.0f,IM_COL32(200,80,255,(int)(90+150*pulse)),32);
-  dl->AddCircleFilled(c,br,IM_COL32(160,32,240,255),32);
-  dl->AddCircle(c,br,IM_COL32(255,255,255,200),32,1.5f);
-  dl->AddText(ImVec2(c.x-5,c.y-7),IM_COL32(255,255,255,255),"T");
-  ImGui::End(); ImGui::PopStyleVar();
-  if(G.menuOpen){
-    ImGui::SetNextWindowSize(ImVec2(std::min(520.0f,io.DisplaySize.x-16),std::min(700.0f,io.DisplaySize.y-60)),ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(8,180),ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(G.cfg.opacity);
-    ImGui::Begin("libtool",&G.menuOpen);
-    if(ImGui::BeginTabBar("##main")){
-      if(ImGui::BeginTabItem("Settings")){ tabSettings(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Patches")){ tabPatches(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Hooks")){ tabHooks(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Trackers")){ tabTrackers(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Dumper")){ tabDumper(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Recorder")){ tabRecorder(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Monitor")){ tabMonitor(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Script")){ tabScript(); ImGui::EndTabItem(); }
-      if(ImGui::BeginTabItem("Classes")){ tabClasses(); ImGui::EndTabItem(); }
+}
+
+void listWindow(ClassWindow& w) {
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputTextWithHint("##f", "filter (case-insensitive)", w.filter, sizeof w.filter);
+  ImGui::Combo("search in", &w.mode, "Class names\0Methods\0Fields\0");
+  if (w.mode == 1) ImGui::Combo("match", &w.sub, "Name\0Return type\0Parameter type\0");
+  if (w.mode == 2) ImGui::Combo("match", &w.sub, "Name\0Type\0");
+  if (w.mode != 1 && w.mode != 2) w.sub = 0;
+  if (!w.searching) {
+    if (ImGui::Button("Search")) {
+      w.searching = true;
+      w.progress = -1;
+      post(json{{"t", "enum"}, {"filter", w.filter}, {"mode", w.mode}, {"sub", w.sub}, {"ctx", {{"w", w.id}, {"k", "list"}}}});
+    }
+  } else if (ImGui::Button("Stop")) {
+    post(json{{"t", "enumCancel"}});
+  }
+  ImGui::SameLine();
+  if (ImGui::SmallButton("close window")) w.open = false;
+  if (w.searching) {
+    if (w.progress >= 0) ImGui::TextDisabled("searching... %d%%", w.progress);
+    else ImGui::TextDisabled("searching...");
+  }
+  ImGui::Text("%zu results%s", w.results.size(), w.truncated ? " (truncated - narrow the filter)" : "");
+  ImGui::BeginChild("##res", ImVec2(-FLT_MIN, -FLT_MIN), true, ImGuiWindowFlags_HorizontalScrollbar);
+  ImGuiListClipper clip;
+  clip.Begin((int)w.results.size());
+  while (clip.Step()) {
+    for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+      ImGui::PushID(i);
+      if (ImGui::Selectable(w.results[i].c_str())) ui::openClass(w.results[i]);
+      ImGui::PopID();
+    }
+  }
+  ImGui::EndChild();
+}
+
+void tabClasses() {
+  if (G.wins.empty()) { ClassWindow w; w.id = G.nextWin++; G.wins.push_back(w); }
+  if (ImGui::BeginTabBar("##cw", ImGuiTabBarFlags_AutoSelectNewTabs | ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_TabListPopupButton)) {
+    if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing | ImGuiTabItemFlags_NoTooltip)) {
+      ClassWindow w;
+      w.id = G.nextWin++;
+      w.focus = true;
+      G.wins.push_back(w);
+    }
+    for (auto& w : G.wins) {
+      if (!w.open) continue;
+      const std::string lab = w.title + "###w" + std::to_string(w.id);
+      const ImGuiTabItemFlags fl = w.focus ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+      w.focus = false;
+      if (ImGui::BeginTabItem(lab.c_str(), &w.open, fl)) {
+        if (w.isList) listWindow(w); else classWindow(w);
+        ImGui::EndTabItem();
+      }
+    }
+    ImGui::EndTabBar();
+  }
+  std::vector<long long> release;
+  for (const auto& w : G.wins) if (!w.open && w.handle) release.push_back(w.handle);
+  if (!release.empty()) post(json{{"t", "release"}, {"hs", release}});
+  G.wins.erase(std::remove_if(G.wins.begin(), G.wins.end(), [](const ClassWindow& w) { return !w.open; }), G.wins.end());
+}
+
+// ------------------------------------------------------------------------------ frame
+void drawToggle(ImGuiIO& io) {
+  const float d = g_density.load();
+  const float S = 36.0f * d;
+  static ImVec2 tpos(-1, -1);
+  if (tpos.x < 0) tpos = ImVec2(8.0f * d, 80.0f * d);
+  tpos.x = std::clamp(tpos.x, 0.0f, std::max(0.0f, io.DisplaySize.x - S));
+  tpos.y = std::clamp(tpos.y, 0.0f, std::max(0.0f, io.DisplaySize.y - S));
+  ImGui::SetNextWindowPos(tpos, ImGuiCond_Always);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+  ImGui::Begin("##toggle", nullptr,
+               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize |
+                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+  ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());   // never buried under the menu it opens
+  ImGui::InvisibleButton("##tgl", ImVec2(S, S));
+  static bool pressed = false, dragMode = false;
+  static ImVec2 pressPos, startPos;
+  if (ImGui::IsItemActivated()) { pressed = true; dragMode = false; pressPos = io.MousePos; startPos = tpos; }
+  if (pressed && ImGui::IsMouseDown(0)) {
+    const ImVec2 dv(io.MousePos.x - pressPos.x, io.MousePos.y - pressPos.y);
+    if (std::fabs(dv.x) + std::fabs(dv.y) > 4.0f * d) dragMode = true;
+    if (dragMode) tpos = ImVec2(startPos.x + dv.x, startPos.y + dv.y);
+  }
+  if (pressed && ImGui::IsMouseReleased(0)) {
+    pressed = false;
+    if (!dragMode) G.menuOpen = !G.menuOpen;
+    dragMode = false;
+  }
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  const ImVec2 p = ImGui::GetItemRectMin();
+  const ImVec2 c(p.x + S * 0.5f, p.y + S * 0.5f);
+  const float pulse = 0.5f + 0.5f * std::sin((float)ImGui::GetTime() * 2.5f);
+  const float r = S * 0.417f;
+  const ImVec2 a(c.x, c.y - r), b(c.x - r * 0.87f, c.y + r * 0.5f), cc(c.x + r * 0.87f, c.y + r * 0.5f);
+  dl->AddTriangle(a, b, cc, IM_COL32(0, 255, 150, (int)(70 + 120 * pulse)), (3.0f + 2.0f * pulse) * d * 0.5f);
+  dl->AddTriangle(a, b, cc, IM_COL32(0, 168, 107, 255), 1.5f * d * 0.5f);
+  const float br = S * 0.194f + 2.0f * pulse * d * 0.5f;
+  dl->AddCircleFilled(c, br + 4.0f * d * 0.5f, IM_COL32(200, 80, 255, (int)(90 + 150 * pulse)), 32);
+  dl->AddCircleFilled(c, br, IM_COL32(160, 32, 240, 255), 32);
+  dl->AddCircle(c, br, IM_COL32(255, 255, 255, 200), 32, 1.5f * d * 0.5f);
+  const ImVec2 ts = ImGui::CalcTextSize("T");
+  dl->AddText(ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 255), "T");
+  ImGui::End();
+  ImGui::PopStyleVar();
+}
+
+void drawMenu(ImGuiIO& io) {
+  const float d = g_density.load();
+  const float top = std::min(122.0f * d, io.DisplaySize.y * 0.2f);              // below the toggle button
+  ImGui::SetNextWindowSize(ImVec2(std::min(io.DisplaySize.x - 16.0f, 300.0f * d), std::min(io.DisplaySize.y - top - 8.0f, 420.0f * d)),
+                           ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowPos(ImVec2(8, top), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowBgAlpha(G.cfg.opacity);
+  if (ImGui::Begin("libtool", &G.menuOpen)) {
+    if (ImGui::BeginTabBar("##main", ImGuiTabBarFlags_FittingPolicyScroll)) {
+      if (ImGui::BeginTabItem("Settings")) { tabSettings(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Patches")) { tabPatches(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Hooks")) { tabHooks(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Trackers")) { tabTrackers(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Dumper")) { tabDumper(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Recorder")) { tabRecorder(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Monitor")) { tabMonitor(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Script")) { tabScript(); ImGui::EndTabItem(); }
+      if (ImGui::BeginTabItem("Classes", nullptr, g_selectClasses ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
+        tabClasses();
+        ImGui::EndTabItem();
+      }
       ImGui::EndTabBar();
-            }
-            { ImVec2 wp=ImGui::GetWindowPos(), ws=ImGui::GetWindowSize();
-              g_mx0.store(wp.x); g_my0.store(wp.y); g_mx1.store(wp.x+ws.x); g_my1.store(wp.y+ws.y); }
-            ImGui::End();
-  }
-  if(g_detailOpen){ g_detailShow=true; g_detailOpen=false; }
-  if(g_detailShow){
-    ImGui::SetNextWindowSize(ImVec2(400,300),ImGuiCond_FirstUseEver);
-    if(ImGui::Begin("Call stack",&g_detailShow)){
-      for(auto& f:g_detail.stack){ if(ImGui::Selectable(f.s.c_str())) openClass(f.c); }
-      if(ImGui::Button("Close")) g_detailShow=false;
     }
-    ImGui::End();
   }
-  float y=io.DisplaySize.y-30;
-  for(auto it=G.toasts.begin();it!=G.toasts.end();){
-    it->second-=io.DeltaTime;
-    if(it->second<=0){ it=G.toasts.erase(it); continue; }
-    ImGui::SetNextWindowPos(ImVec2(8,y-28)); y-=32;
-    ImGui::Begin(("##toast"+std::to_string((size_t)&*it)).c_str(),nullptr,
-      ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoInputs|ImGuiWindowFlags_NoNav);
-    ImGui::TextUnformatted(it->first.c_str()); ImGui::End(); ++it;
+  ImGui::End();
+  g_selectClasses = false;
+}
+
+void drawDetail(ImGuiIO& io) {
+  if (!g_detailShow) return;
+  const float d = g_density.load();
+  ImGui::SetNextWindowSize(ImVec2(std::min(io.DisplaySize.x - 16.0f, 260.0f * d), std::min(io.DisplaySize.y - 60.0f, 200.0f * d)),
+                           ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowPos(ImVec2(8, 60.0f * d), ImGuiCond_FirstUseEver);
+  if (g_detailFocus) { ImGui::SetNextWindowFocus(); g_detailFocus = false; }
+  if (ImGui::Begin("Details", &g_detailShow)) {
+    ImGui::TextWrapped("%s", g_detail.text.c_str());
+    if (!g_detail.preview.empty()) {
+      ImGui::Separator();
+      ImGui::TextWrapped("%s", g_detail.preview.c_str());
+    }
+    if (!g_detail.stack.empty()) {
+      ImGui::Separator();
+      ImGui::TextDisabled("caller stack (tap to open the class)");
+      drawStack(g_detail.stack);
+    }
+    ImGui::Separator();
+    if (ImGui::Button("Copy text")) copyText(g_detail.preview.empty() ? g_detail.text : g_detail.text + "\n" + g_detail.preview);
+    ImGui::SameLine();
+    if (ImGui::Button("Close")) g_detailShow = false;
+  }
+  ImGui::End();
+}
+
+void drawToasts(ImGuiIO& io) {
+  const float d = g_density.load();
+  float y = io.DisplaySize.y - 12.0f * d;
+  int slot = 0;
+  for (auto it = G.toasts.begin(); it != G.toasts.end();) {
+    it->second -= io.DeltaTime;
+    if (it->second <= 0) { it = G.toasts.erase(it); continue; }
+    ImGui::SetNextWindowPos(ImVec2(8.0f * d, y), ImGuiCond_Always, ImVec2(0, 1));
+    ImGui::Begin(("##toast" + std::to_string(slot++)).c_str(), nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextUnformatted(it->first.c_str());
+    y -= ImGui::GetWindowHeight() + 4.0f * d;
+    ImGui::End();
+    ++it;
   }
 }
-} // namespace ui
+
+}  // namespace
+
+namespace ui {
+void draw() {
+  std::lock_guard<std::mutex> lk(G.mtx);
+  applyTheme();
+  flushOpen();
+  ImGuiIO& io = ImGui::GetIO();
+  io.FontGlobalScale = std::clamp(G.cfg.fontScale, 0.6f, 2.5f);
+  g_menuOpen.store(G.menuOpen);
+  drawToggle(io);
+  if (G.menuOpen) drawMenu(io);
+  drawDetail(io);
+  drawToasts(io);
+}
+}  // namespace ui

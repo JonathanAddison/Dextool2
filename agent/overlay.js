@@ -1,185 +1,284 @@
+// Hosts the native ImGui renderer in a translucent SurfaceView on top of the current
+// Activity, forwards touches and bridges the soft keyboard through a hidden EditText.
 import Java from 'frida-java-bridge';
-function diag(m){ try{ send({t:'diag',msg:'overlay: '+m}); }catch(e){} }
-let NF=null, overlayView=null, proxy=null, currentDecor=null, lastText='', imeShown=false;
-function natives(){
-  if(NF) return NF;
-  const g=n=>Module.getExportByName('libtool.so',n);
-  NF={
-    surfaceJava:new NativeFunction(g('tool_surface_from_java'),'void',['pointer','int','int','float']),
-    resize:new NativeFunction(g('tool_surface_resize'),'void',['int','int']),
-    destroy:new NativeFunction(g('tool_surface_destroy'),'void',[]),
-    touch:new NativeFunction(g('tool_touch'),'int',['int','float','float']),
-    text:new NativeFunction(g('tool_text'),'void',['pointer']),
-    special:new NativeFunction(g('tool_special'),'void',['int'])
+import { diag as rawDiag, onMain } from './util.js';
+
+function diag(m) { rawDiag('overlay: ' + m); }
+
+let NF = null;
+let overlayView = null, proxy = null, currentDecor = null;
+let lastText = '', imeShown = false, muteWatch = false;
+let gen = 0, started = false, pollTimer = null;
+
+function natives() {
+  if (NF !== null) return NF;
+  const g = n => Module.getExportByName('libtool.so', n);
+  NF = {
+    surfaceJava: new NativeFunction(g('tool_surface_from_java'), 'void', ['pointer', 'int', 'int', 'float', 'int']),
+    resize: new NativeFunction(g('tool_surface_resize'), 'void', ['int', 'int', 'int']),
+    destroy: new NativeFunction(g('tool_surface_destroy'), 'void', ['int']),
+    touch: new NativeFunction(g('tool_touch'), 'int', ['int', 'float', 'float']),
+    text: new NativeFunction(g('tool_text'), 'void', ['pointer']),
+    special: new NativeFunction(g('tool_special'), 'void', ['int']),
+    wantText: new NativeFunction(g('tool_want_text'), 'int', [])
   };
   return NF;
 }
-function sendText(s){ const p=Memory.allocUtf8String(s); natives().text(p); }
-function jstrToJs(j){
-  if(typeof j==='string') return j;
-  try{
-    const b=j.getBytes('UTF-8'); const n=b.length; const u=new Uint8Array(n);
-    for(let i=0;i<n;i++){ let x=b[i]; if(x<0)x+=256; u[i]=x; }
-    return new TextDecoder().decode(u);
-  }catch(e){ return ''+j; }
+
+// ------------------------------------------------------------------- keyboard
+function sendText(s) { natives().text(Memory.allocUtf8String(s)); }
+
+function resetProxyText() {
+  muteWatch = true;
+  try { if (proxy !== null) proxy.getText().clear(); } catch (e) { /* ignore */ } finally { muteWatch = false; }
+  lastText = '';
 }
-function showIME(on){
-  if(on===imeShown||!proxy) return; imeShown=on;
-  try{
-    const imm=Java.cast(proxy.getContext().getSystemService('input_method'),
-      Java.use('android.view.inputmethod.InputMethodManager'));
-    if(on){ proxy.setFocusableInTouchMode(true); proxy.requestFocus(); imm.showSoftInput(proxy,0); }
-    else { imm.hideSoftInputFromWindow(proxy.getWindowToken(),0); proxy.clearFocus(); }
-  }catch(e){ diag('IME err '+e); }
-}
-function detach(){
-  try{ Java.performNow(()=>{
-    if(currentDecor){
-      const vg=Java.cast(currentDecor,Java.use('android.view.ViewGroup'));
-      if(overlayView) vg.removeView(overlayView);
-      if(proxy) vg.removeView(proxy);
-    }
-  }); }catch(e){}
-  overlayView=null; proxy=null; currentDecor=null; imeShown=false; lastText='';
-}
-let mainQueue=[], MainRunner=null;
-function runOnMain(fn){
-  mainQueue.push(fn);
-  if(!MainRunner){
-    MainRunner=Java.registerClass({name:'re.tool.MR'+Date.now(),
-      implements:[Java.use('java.lang.Runnable')],
-      methods:{ run(){ while(mainQueue.length){ const f=mainQueue.shift(); try{ f(); }catch(e){ diag('main err '+e); } } } }});
+
+// Apply the difference between the proxy's text and what ImGui already received:
+// handles typing, backspace, replacement and auto-correct alike.
+function syncText(s) {
+  const N = natives();
+  let cp = 0;
+  const n = Math.min(s.length, lastText.length);
+  while (cp < n && s.charCodeAt(cp) === lastText.charCodeAt(cp)) cp++;
+  if (cp > 0) {
+    const c = lastText.charCodeAt(cp - 1);
+    if (c >= 0xd800 && c <= 0xdbff) cp--;                      // do not split a surrogate pair
   }
-  Java.use('android.os.Handler').$new(Java.use('android.os.Looper').getMainLooper()).post(MainRunner.$new());
+  const removed = Array.from(lastText.slice(cp)).length;       // ImGui deletes per code point
+  for (let i = 0; i < removed; i++) N.special(1);
+  let chunk = '';
+  for (const ch of s.slice(cp)) {
+    if (ch === '\n') { if (chunk !== '') { sendText(chunk); chunk = ''; } N.special(2); } else chunk += ch;
+  }
+  if (chunk !== '') sendText(chunk);
+  lastText = s;
 }
-function currentActivity(){
-  try{
-    const AT=Java.use('android.app.ActivityThread');
-    const at=AT.currentActivityThread();
-    const f=at.getClass().getDeclaredField('mActivities');
-    f.setAccessible(true);
-    const map=Java.cast(f.get(at), Java.use('java.util.Map'));
-    const it=map.values().iterator();
-    const Activity=Java.use('android.app.Activity');
-    while(it.hasNext()){
-      const rec=it.next();
-      const rf=rec.getClass().getDeclaredField('activity');
-      rf.setAccessible(true);
-      const a=rf.get(rec);
-      if(a!==null){ const act=Java.cast(a,Activity); if(!act.isFinishing()) return Java.retain(act); }
+
+function showIME(on) {
+  if (on === imeShown || proxy === null) return;
+  imeShown = on;
+  try {
+    const imm = Java.cast(proxy.getContext().getSystemService('input_method'),
+      Java.use('android.view.inputmethod.InputMethodManager'));
+    if (on) {
+      proxy.setFocusableInTouchMode(true);
+      proxy.requestFocus();
+      imm.showSoftInput(proxy, 0);
+    } else {
+      imm.hideSoftInputFromWindow(proxy.getWindowToken(), 0);
+      proxy.clearFocus();
+      resetProxyText();
     }
-  }catch(e){ diag('currentActivity err '+e); }
+  } catch (e) { diag('IME err ' + e); }
+}
+
+// ImGui knows after the frame that processed a tap whether a text field is active,
+// so the keyboard follows that state instead of guessing at touch-down time.
+function startPoll() {
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(() => {
+    if (proxy === null) return;
+    let want = false;
+    try { want = natives().wantText() !== 0; } catch (e) { return; }
+    if (want !== imeShown) onMain(() => showIME(want));
+  }, 150);
+}
+
+// --------------------------------------------------------------------- attach
+function detach() {
+  try {
+    Java.performNow(() => {
+      if (currentDecor !== null) {
+        const vg = Java.cast(currentDecor, Java.use('android.view.ViewGroup'));
+        if (overlayView !== null) vg.removeView(overlayView);
+        if (proxy !== null) vg.removeView(proxy);
+      }
+    });
+  } catch (e) { /* the decor may already be gone */ }
+  overlayView = null; proxy = null; currentDecor = null;
+  imeShown = false; lastText = '';
+}
+
+function attach(activity) {
+  try {
+    Java.performNow(() => {
+      const decor = activity.getWindow().getDecorView();
+      if (currentDecor !== null && overlayView !== null && currentDecor.equals(decor)) return;
+      diag('attach');
+      detach();
+      const N = natives();
+      const myGen = ++gen;                     // lets native ignore callbacks of an older surface
+      currentDecor = Java.retain(decor);
+      activity.getWindow().setSoftInputMode(
+        Java.use('android.view.WindowManager$LayoutParams').SOFT_INPUT_ADJUST_RESIZE.value);
+
+      const v = Java.use('android.view.SurfaceView').$new(activity);
+      v.setZOrderOnTop(true);
+      v.getHolder().setFormat(Java.use('android.graphics.PixelFormat').TRANSLUCENT.value);
+      const density = activity.getResources().getDisplayMetrics().density.value;
+
+      const CB = Java.registerClass({
+        name: 're.tool.CB' + Date.now().toString(36),
+        implements: [Java.use('android.view.SurfaceHolder$Callback')],
+        methods: {
+          surfaceCreated(h) {
+            try {
+              const r = h.getSurfaceFrame();
+              diag('surface ' + r.width() + 'x' + r.height() + ' gen ' + myGen);
+              N.surfaceJava(h.getSurface().$h, r.width(), r.height(), density, myGen);
+            } catch (e) { diag('surfaceCreated err ' + e); }
+          },
+          surfaceChanged(h, f, w, hh) { try { N.resize(w, hh, myGen); } catch (e) { diag('resize err ' + e); } },
+          surfaceDestroyed(h) { diag('surfaceDestroyed gen ' + myGen); try { N.destroy(myGen); } catch (e) { diag('destroy err ' + e); } }
+        }
+      });
+      v.getHolder().addCallback(CB.$new());
+
+      const T = Java.registerClass({
+        name: 're.tool.T' + Date.now().toString(36),
+        implements: [Java.use('android.view.View$OnTouchListener')],
+        methods: {
+          onTouch(view, e) {
+            try { return (N.touch(e.getActionMasked(), e.getX(), e.getY()) & 1) !== 0; } catch (x) { return false; }
+          }
+        }
+      });
+      v.setOnTouchListener(T.$new());
+
+      // hidden single-line-size EditText that receives the soft keyboard input
+      const ET = Java.use('android.widget.EditText');
+      proxy = Java.retain(ET.$new(activity));
+      proxy.setTextSize(1);
+      proxy.setAlpha(0.0);
+      proxy.setFocusable(true);
+      proxy.setFocusableInTouchMode(true);
+      const IT = Java.use('android.text.InputType');
+      proxy.setInputType(IT.TYPE_CLASS_TEXT.value | IT.TYPE_TEXT_FLAG_NO_SUGGESTIONS.value | IT.TYPE_TEXT_FLAG_MULTI_LINE.value);
+      const W = Java.registerClass({
+        name: 're.tool.W' + Date.now().toString(36),
+        implements: [Java.use('android.text.TextWatcher')],
+        methods: {
+          beforeTextChanged(s, a, b, c) { /* unused */ },
+          onTextChanged(s, a, b, c) { /* unused */ },
+          afterTextChanged(ed) {
+            if (muteWatch) return;
+            try {
+              syncText(String(ed.toString()));
+              if (lastText.length > 4000) resetProxyText();
+            } catch (e) { diag('text err ' + e); }
+          }
+        }
+      });
+      proxy.addTextChangedListener(W.$new());
+      // Backspace on an empty field produces no text change; it arrives as a key event.
+      const K = Java.registerClass({
+        name: 're.tool.K' + Date.now().toString(36),
+        implements: [Java.use('android.view.View$OnKeyListener')],
+        methods: {
+          onKey(view, keyCode, ev) {
+            try {
+              if (keyCode === 67 && ev.getAction() === 0 && proxy !== null && proxy.getText().length() === 0) {
+                N.special(1);
+                return true;
+              }
+            } catch (e) { /* ignore */ }
+            return false;
+          }
+        }
+      });
+      proxy.setOnKeyListener(K.$new());
+
+      const LP = Java.use('android.widget.FrameLayout$LayoutParams');
+      const vg = Java.cast(decor, Java.use('android.view.ViewGroup'));
+      vg.addView(proxy, LP.$new(1, 1));
+      vg.addView(v, LP.$new(-1, -1));
+      overlayView = Java.retain(v);
+      startPoll();
+
+      try {                                    // some ROMs need a nudge before the first layout pass
+        v.setVisibility(Java.use('android.view.View').VISIBLE.value);
+        v.bringToFront(); v.requestLayout(); v.invalidate();
+        decor.requestLayout(); decor.invalidate();
+        const Kick = Java.registerClass({
+          name: 're.tool.Kick' + Date.now().toString(36),
+          implements: [Java.use('java.lang.Runnable')],
+          methods: { run() { try { v.requestLayout(); v.invalidate(); decor.requestLayout(); decor.invalidate(); } catch (e) { /* ignore */ } } }
+        });
+        Java.use('android.os.Handler').$new(Java.use('android.os.Looper').getMainLooper()).postDelayed(Kick.$new(), 300);
+      } catch (e) { /* cosmetic only */ }
+      diag('attached gen ' + myGen);
+    });
+  } catch (e) { diag('attach err ' + e); }
+}
+
+// ------------------------------------------------------------ activity lookup
+function currentActivityReflect() {
+  try {
+    const at = Java.use('android.app.ActivityThread').currentActivityThread();
+    const f = at.getClass().getDeclaredField('mActivities');
+    f.setAccessible(true);
+    const map = Java.cast(f.get(at), Java.use('java.util.Map'));
+    const it = map.values().iterator();
+    const Activity = Java.use('android.app.Activity');
+    while (it.hasNext()) {
+      const rec = it.next();
+      const rf = rec.getClass().getDeclaredField('activity');
+      rf.setAccessible(true);
+      const a = rf.get(rec);
+      if (a !== null) {
+        const act = Java.cast(a, Activity);
+        if (!act.isFinishing()) return Java.retain(act);
+      }
+    }
+  } catch (e) { diag('currentActivity (reflection) ' + e); }
   return null;
 }
-function attach(activity){
-  try{ Java.performNow(()=>{
-    const decor=activity.getWindow().getDecorView();
-    if(currentDecor && overlayView && currentDecor.equals(decor)){ diag('already attached'); return; }
-    diag('attach');
-    detach();
-    const N=natives();
-    currentDecor=Java.retain(decor);
-    activity.getWindow().setSoftInputMode(
-      Java.use('android.view.WindowManager$LayoutParams').SOFT_INPUT_ADJUST_RESIZE.value);
-    const SV=Java.use('android.view.SurfaceView');
-    const v=SV.$new(activity);
-    v.setZOrderOnTop(true);
-    v.getHolder().setFormat(Java.use('android.graphics.PixelFormat').TRANSLUCENT.value);
-    const density=activity.getResources().getDisplayMetrics().density.value;
-    const CB=Java.registerClass({
-      name:'re.tool.CB'+Date.now(),
-      implements:[Java.use('android.view.SurfaceHolder$Callback')],
-      methods:{
-        surfaceCreated(h){ try{
-          const s=h.getSurface(); const r=h.getSurfaceFrame();
-          diag('surface '+r.width()+'x'+r.height());
-          N.surfaceJava(s.$h,r.width(),r.height(),density);
-        }catch(e){ diag('surfaceCreated err '+e); } },
-        surfaceChanged(h,f,w,hh){ N.resize(w,hh); },
-        surfaceDestroyed(h){ diag('surfaceDestroyed'); N.destroy(); }
-      }
+
+// Fallback when hidden-API restrictions block the reflection above.
+function currentActivityHeap() {
+  let found = null;
+  try {
+    Java.choose('android.app.Activity', {
+      onMatch(a) {
+        try { if (!a.isFinishing()) { found = Java.retain(a); return 'stop'; } } catch (e) { /* ignore */ }
+        return undefined;
+      },
+      onComplete() { /* synchronous */ }
     });
-    v.getHolder().addCallback(CB.$new());
-    const T=Java.registerClass({
-      name:'re.tool.T'+Date.now(),
-      implements:[Java.use('android.view.View$OnTouchListener')],
-      methods:{ onTouch(v,e){
-        const a=e.getActionMasked(); const r=N.touch(a,e.getX(),e.getY());
-        if(a===0) showIME((r&2)!==0);
-        return (r&1)!==0;
-      } }
-    });
-    v.setOnTouchListener(T.$new());
-    const ET=Java.use('android.widget.EditText');
-    proxy=Java.retain(ET.$new(activity));
-    proxy.setTextSize(1); proxy.setAlpha(0.0);
-    proxy.setFocusable(true); proxy.setFocusableInTouchMode(true);
-    const IT=Java.use('android.text.InputType');
-    proxy.setInputType(IT.TYPE_CLASS_TEXT.value | IT.TYPE_TEXT_FLAG_NO_SUGGESTIONS.value);
-    const W=Java.registerClass({
-      name:'re.tool.W'+Date.now(),
-      implements:[Java.use('android.text.TextWatcher')],
-      methods:{
-        beforeTextChanged(s,a,b,c){}, onTextChanged(s,a,b,c){},
-        afterTextChanged(ed){ try{
-          const s=jstrToJs(Java.use('java.lang.String').valueOf(ed));
-          if(s.length>lastText.length&&s.startsWith(lastText)){
-            const add=s.substring(lastText.length);
-            for(const ch of add){ if(ch==='\n') N.special(2); else sendText(ch); }
-          } else if(s.length<lastText.length&&lastText.startsWith(s)){
-            for(let i=0;i<lastText.length-s.length;i++) N.special(1);
-          } else { sendText(s); }
-          lastText=s;
-        }catch(e){} }
-      }
-    });
-    proxy.addTextChangedListener(W.$new());
-    const LP=Java.use('android.widget.FrameLayout$LayoutParams');
-    const vg=Java.cast(decor,Java.use('android.view.ViewGroup'));
-    vg.addView(proxy,LP.$new(1,1));
-    vg.addView(v,LP.$new(-1,-1));
-    overlayView=Java.retain(v);
-    try{
-      v.setVisibility(Java.use('android.view.View').VISIBLE.value);
-      v.bringToFront(); v.requestLayout(); v.invalidate();
-      decor.requestLayout(); decor.invalidate();
-      const Kick=Java.registerClass({name:'re.tool.Kick'+Date.now(),
-        implements:[Java.use('java.lang.Runnable')],
-        methods:{ run(){ try{ v.requestLayout(); v.invalidate(); decor.requestLayout(); decor.invalidate(); }catch(e){} } }});
-      Java.use('android.os.Handler').$new(Java.use('android.os.Looper').getMainLooper())
-        .postDelayed(Kick.$new(),300);
-    }catch(e){}
-    diag('attached');
-  }); }catch(e){ diag('attach err '+e); }
+  } catch (e) { diag('currentActivity (heap) ' + e); }
+  return found;
 }
-function start(app){
-  try{
-    const LC=Java.registerClass({
-      name:'re.tool.LC'+Date.now(),
-      implements:[Java.use('android.app.Application$ActivityLifecycleCallbacks')],
-      methods:{
-        onActivityCreated(a,b){}, onActivityStarted(a){},
-        onActivityResumed(a){ const r=Java.retain(a); runOnMain(()=>attach(r)); },
-        onActivityPaused(a){},
-        onActivityStopped(a){}, onActivitySaveInstanceState(a,b){},
-        onActivityDestroyed(a){}
+
+export function start(app) {
+  if (started) return;
+  started = true;
+  try {
+    const LC = Java.registerClass({
+      name: 're.tool.LC' + Date.now().toString(36),
+      implements: [Java.use('android.app.Application$ActivityLifecycleCallbacks')],
+      methods: {
+        onActivityCreated(a, b) { /* unused */ },
+        onActivityStarted(a) { /* unused */ },
+        onActivityResumed(a) { const r = Java.retain(a); onMain(() => attach(r)); },
+        onActivityPaused(a) { /* unused */ },
+        onActivityStopped(a) { /* unused */ },
+        onActivitySaveInstanceState(a, b) { /* unused */ },
+        onActivityDestroyed(a) { /* unused */ }
       }
     });
     app.registerActivityLifecycleCallbacks(LC.$new());
     diag('lifecycle registered');
-    const a=currentActivity();
-    if(a){ diag('current activity found'); runOnMain(()=>attach(a)); }
-    else diag('no current activity yet');
-    let n=0;
-    function retry(){
-      if(n++>=6 || (currentDecor&&overlayView)) return;
-      Java.performNow(()=>{
-        const x=currentActivity();
-        if(x){ diag('retry found activity'); runOnMain(()=>attach(x)); }
-        else setTimeout(retry,300);
+
+    // The first onResume usually happened before the agent was ready: look for the activity.
+    let n = 0;
+    const retry = () => {
+      if (n++ >= 20 || (currentDecor !== null && overlayView !== null)) return;
+      Java.performNow(() => {
+        const x = currentActivityReflect() || (n > 2 ? currentActivityHeap() : null);
+        if (x !== null) { diag('activity found (try ' + n + ')'); onMain(() => attach(x)); } else setTimeout(retry, 500);
       });
-    }
-    setTimeout(retry,300);
-  }catch(e){ diag('start err '+e); }
+    };
+    retry();
+  } catch (e) { diag('start err ' + e); started = false; }
 }
-export { start };

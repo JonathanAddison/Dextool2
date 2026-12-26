@@ -1,0 +1,22 @@
+{
+  "name": "dextool2-agent",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Frida-gum agent bundled into libtool.so",
+  "scripts": {
+    "bundle": "esbuild agent/index.js --bundle --format=iife --target=es2020 --platform=browser --define:global=globalThis --outfile=build/agent.js",
+    "lint": "eslint agent tests/js",
+    "test": "node tests/js/run.mjs"
+  },
+  "dependencies": {
+    "buffer": "6.0.3",
+    "frida-java-bridge": "6.3.9"
+  },
+  "devDependencies": {
+    "@types/frida-gum": "18.8.2",
+    "esbuild": "0.28.2",
+    "eslint": "9.39.5",
+    "globals": "17.15.0"
+  }
+}

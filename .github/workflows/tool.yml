@@ -1,0 +1,135 @@
+name: Build libtool.so + test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Fast gate: lints and runs the two host-side test suites (the agent's Node/Frida-mock
+  # scenarios and the native ImGui end-to-end UI test) without needing the Android NDK at
+  # all. The Android cross-build below only starts once this job has passed.
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+
+      - name: Install agent dependencies
+        run: npm ci
+
+      - name: Lint agent + tests
+        run: npm run lint
+
+      - name: Agent test suite (mocked Frida/Java runtime)
+        run: npm test
+
+      - name: inject.py unit tests
+        run: python3 tests/tools/test_inject.py
+
+      - name: Fetch ImGui + nlohmann/json (for the native test build only)
+        run: |
+          mkdir -p deps
+          git clone --depth 1 --branch v1.90.9 https://github.com/ocornut/imgui deps/imgui
+          mkdir -p deps/json/nlohmann
+          curl -fL -o deps/json/nlohmann/json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
+
+      - name: Native end-to-end UI test (ASan + UBSan)
+        env:
+          DEPS: ${{ github.workspace }}/deps
+        run: bash tests/native/run.sh
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with: { ndk-version: r26d }
+
+      - name: Bundle agent
+        run: |
+          npm ci
+          npm run bundle
+          node --check build/agent.js
+          mkdir -p build/generated
+          (cd build && xxd -i agent.js > generated/agent_js.h)
+
+      - name: Fetch devkits / imgui / json
+        run: |
+          mkdir -p deps
+          V="${FRIDA_VERSION:-16.7.19}"
+          for ABI in arm64 arm; do
+            URL="https://github.com/frida/frida/releases/download/$V/frida-gumjs-devkit-$V-android-$ABI.tar.xz"
+            if ! curl -fL -o devkit-$ABI.tar.xz "$URL"; then
+              V=$(curl -fsSL "https://api.github.com/repos/frida/frida/releases?per_page=100" | jq -r '[.[].tag_name | select(startswith("16."))][0]')
+              curl -fL -o devkit-$ABI.tar.xz "https://github.com/frida/frida/releases/download/$V/frida-gumjs-devkit-$V-android-$ABI.tar.xz"
+            fi
+            mkdir -p deps/gum-$ABI; tar -xf devkit-$ABI.tar.xz -C deps/gum-$ABI
+          done
+          git clone --depth 1 --branch v1.90.9 https://github.com/ocornut/imgui deps/imgui
+          mkdir -p deps/json/nlohmann
+          curl -fL -o deps/json/nlohmann/json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
+
+      - name: Build libtool.so
+        run: |
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          for PAIR in "arm64-v8a:arm64" "armeabi-v7a:arm"; do
+            AABI="${PAIR%%:*}"; GABI="${PAIR##*:}"
+            cmake -S . -B build/$AABI -Wno-deprecated \
+              -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+              -DANDROID_ABI=$AABI -DANDROID_PLATFORM=android-26 -DCMAKE_BUILD_TYPE=Release \
+              -DGUM_DIR=$GITHUB_WORKSPACE/deps/gum-$GABI \
+              -DIMGUI_DIR=$GITHUB_WORKSPACE/deps/imgui \
+              -DJSON_DIR=$GITHUB_WORKSPACE/deps/json \
+              -DGEN_DIR=$GITHUB_WORKSPACE/build/generated
+            cmake --build build/$AABI -j$(nproc)
+          done
+          mkdir -p out
+          cp build/arm64-v8a/libtool.so out/libtool-arm64-v8a.so
+          cp build/armeabi-v7a/libtool.so out/libtool-armeabi-v7a.so
+
+      - name: Build test APK
+        run: |
+          set -e
+          pick_bt(){ for v in 36.0.0 35.0.0 34.0.0; do [ -d "$ANDROID_HOME/build-tools/$v" ] && { echo "$ANDROID_HOME/build-tools/$v"; return; }; done; ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1; }
+          pick_pj(){ for v in 34 35 36; do [ -f "$ANDROID_HOME/platforms/android-$v/android.jar" ] && { echo "$ANDROID_HOME/platforms/android-$v/android.jar"; return; }; done; ls -d "$ANDROID_HOME"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1; }
+          BT=$(pick_bt); PJ=$(pick_pj); BT="${BT%/}"
+          [ -n "$BT" ] && [ -n "$PJ" ] || { echo "::error::no Android build-tools/platform found under \$ANDROID_HOME ($ANDROID_HOME)"; exit 1; }
+          echo "BT=$BT PJ=$PJ"
+          mkdir -p build/apk/obj build/apk/lib/arm64-v8a build/apk/lib/armeabi-v7a
+          "$BT/aapt2" link --manifest testapp/AndroidManifest.xml -I "$PJ" \
+            --min-sdk-version 26 --target-sdk-version 34 -o build/apk/base.apk
+          javac -g -nowarn -source 8 -target 8 -bootclasspath "$PJ" -d build/apk/obj \
+            testapp/src/com/example/tooltest/*.java
+          "$BT/d8" --release --min-api 26 --lib "$PJ" --output build/apk $(find build/apk/obj -name '*.class')
+          (cd build/apk && zip -j base.apk classes.dex)
+          cp out/libtool-arm64-v8a.so build/apk/lib/arm64-v8a/libtool.so
+          cp out/libtool-armeabi-v7a.so build/apk/lib/armeabi-v7a/libtool.so
+          (cd build/apk && zip -r base.apk lib)
+          "$BT/zipalign" -f 4 build/apk/base.apk build/apk/aligned.apk
+          keytool -genkeypair -keystore build/debug.keystore -alias k -keyalg RSA \
+            -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=tool"
+          "$BT/apksigner" sign --ks build/debug.keystore --ks-pass pass:android \
+            --key-pass pass:android --out out/tooltest.apk build/apk/aligned.apk
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: libtool
+          path: |
+            out/tooltest.apk
+            out/libtool-arm64-v8a.so
+            out/libtool-armeabi-v7a.so
+            tools/inject.py
+          if-no-files-found: error

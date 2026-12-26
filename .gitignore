@@ -1,0 +1,7 @@
+node_modules/
+build/
+deps/
+out/
+*.apk
+*.keystore
+__pycache__/
