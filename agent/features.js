@@ -4,6 +4,7 @@ import Java from 'frida-java-bridge';
 import { diag, emit, toast, safeStr, clip, onMain } from './util.js';
 import { members } from './reflect.js';
 import { setRecord, stopAllRecords } from './hooks.js';
+import { startTlsMonitor, stopTlsMonitor } from './tls-monitor.js';
 
 let ctxRef = null, dirPath = '', publishOn = true, inited = false;
 
@@ -205,61 +206,32 @@ export function record(on, scope) {
 }
 
 // ------------------------------------------------------------------- monitor
-const TLS_LIBS = /libssl|libjavacrypto|conscrypt|boringssl|libcronet|wolfssl|mbedtls/i;
-let monitorOn = false, listeners = [], urlOv = null;
+let monitorOn = false, urlHook = null;
 
 function javaStack() {
   const out = [];
   try {
     if (Java.vm.tryGetEnv() === null) return out;
-    Java.performNow(() => {
-      const t = Java.use('java.lang.Thread').currentThread().getStackTrace();
-      for (let i = 0; i < t.length && out.length < 12; i++) {
-        const c = t[i].getClassName();
-        if (c.startsWith('dalvik.system.VMStack') || c === 'java.lang.Thread' || c.startsWith('re.tool.')) continue;
-        out.push({ s: clip(String(t[i]), 200), c });
-      }
-    });
-  } catch (e) { /* not a Java thread */ }
+    const t = Java.use('java.lang.Thread').currentThread().getStackTrace();
+    for (let i = 0; i < t.length && out.length < 12; i++) {
+      const c = t[i].getClassName();
+      if (c.startsWith('dalvik.system.VMStack') || c === 'java.lang.Thread' || c.startsWith('re.tool.')) continue;
+      out.push({ s: clip(String(t[i]), 200), c });
+    }
+  } catch (e) { /* URL hook may run outside a Java-attached context */ }
   return out;
 }
 
-function preview(p, len) {
-  try {
-    const n = Math.min(len, 512);
-    if (n <= 0) return '';
-    const buf = p.readByteArray(n);
-    if (buf === null) return '';
-    const u = new Uint8Array(buf);
-    let s = '';
-    for (let i = 0; i < u.length; i++) {
-      const c = u[i];
-      s += (c >= 32 && c < 127) || c === 10 || c === 13 || c === 9 ? String.fromCharCode(c) : '.';
-    }
-    return s;
-  } catch (e) { return ''; }
-}
-
-function findSym(mod, name) {
-  try { const a = mod.findExportByName(name); if (a !== null) return a; } catch (e) { /* fall through */ }
-  try {
-    for (const s of mod.enumerateSymbols()) if (s.name === name) return s.address;
-  } catch (e) { /* no symbol table */ }
-  return null;
-}
-
-function logTraffic(dir, fd, len, p) {
-  emit({
-    t: 'log', ch: 'monitor',
-    text: 'TLS ' + dir + ' fd=' + fd + ' len=' + len,
-    preview: preview(p, len), stack: javaStack()
-  });
-}
-
 function stopMonitor() {
-  for (const l of listeners) { try { l.detach(); } catch (e) { /* ignore */ } }
-  listeners = [];
-  if (urlOv !== null) { try { urlOv.implementation = null; } catch (e) { /* ignore */ } urlOv = null; }
+  stopTlsMonitor();
+  if (urlHook !== null) {
+    try {
+      if (urlHook.ov.implementation === urlHook.replacement) {
+        urlHook.ov.implementation = urlHook.previous || null;
+      }
+    } catch (e) { /* class loader may already be gone */ }
+    urlHook = null;
+  }
   try { Interceptor.flush(); } catch (e) { /* ignore */ }
   monitorOn = false;
   emit({ t: 'status', k: 'monitor', on: false });
@@ -269,49 +241,36 @@ function stopMonitor() {
 export function monitor(on) {
   if (!on) { stopMonitor(); return; }
   if (monitorOn) { toast('monitor already running'); return; }
-  let hooked = 0;
-  const seen = new Set();
-  const attach = (addr, cb) => {
-    if (addr === null || seen.has(addr.toString())) return;
-    seen.add(addr.toString());
-    listeners.push(Interceptor.attach(addr, cb));
-    hooked++;
-  };
-  for (const mod of Process.enumerateModules()) {
-    if (!TLS_LIBS.test(mod.name)) continue;
-    const wr = findSym(mod, 'SSL_write'), rd = findSym(mod, 'SSL_read'), gf = findSym(mod, 'SSL_get_fd');
-    const getfd = gf !== null ? new NativeFunction(gf, 'int', ['pointer']) : null;
-    const fdOf = ssl => { try { return getfd !== null ? getfd(ssl) : -1; } catch (e) { return -1; } };
-    attach(wr, {
-      onEnter(a) { try { logTraffic('write', fdOf(a[0]), a[2].toInt32(), a[1]); } catch (e) { /* ignore */ } }
-    });
-    attach(rd, {
-      onEnter(a) { this.ssl = a[0]; this.buf = a[1]; },
-      onLeave(ret) {
-        try {
-          const n = ret.toInt32();
-          if (n > 0) logTraffic('read', fdOf(this.ssl), n, this.buf);
-        } catch (e) { /* ignore */ }
-      }
-    });
-  }
+
+  const tls = startTlsMonitor(event => {
+    emit({ t: 'log', ch: 'monitor', text: event.text, preview: event.preview || '', stack: event.stack || [] });
+  });
+
   let urlOk = false;
   try {
     const ov = Java.use('java.net.URL').openConnection.overload();
-    ov.implementation = function () {
+    const previous = ov.implementation;
+    const replacement = function () {
       try {
         emit({ t: 'log', ch: 'monitor', text: 'URL.openConnection ' + safeStr(this, 300), preview: '', stack: javaStack() });
-      } catch (e) { /* ignore */ }
-      return ov.call(this);
+      } catch (e) { /* never affect the target app */ }
+      return previous ? previous.apply(this, arguments) : ov.call(this);
     };
-    urlOv = ov;
+    ov.implementation = replacement;
+    urlHook = { ov, previous, replacement };
     urlOk = true;
   } catch (e) { diag('monitor url hook: ' + e); }
-  if (hooked === 0 && !urlOk) { stopMonitor(); throw new Error('nothing to hook'); }
+
+  if (tls.nativeHooks === 0 && tls.javaHooks === 0 && !urlOk) {
+    stopMonitor();
+    throw new Error('nothing to hook');
+  }
   monitorOn = true;
   emit({ t: 'status', k: 'monitor', on: true });
-  toast('monitor on: ' + hooked + ' TLS hook(s)' + (urlOk ? ' + URL.openConnection' : '') +
-    (hooked === 0 ? ' (no TLS library exposes SSL_read/SSL_write)' : ''));
+  const tlsCount = tls.nativeHooks + tls.javaHooks;
+  toast('monitor on: ' + tlsCount + ' TLS API hook(s) in ' + tls.modules + ' module(s)' +
+    (urlOk ? ' + URL.openConnection' : '') +
+    (tlsCount === 0 ? ' (no supported TLS API exposed yet)' : ''));
 }
 
 // ----------------------------------------------------------------- clipboard

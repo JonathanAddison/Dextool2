@@ -559,7 +559,7 @@ test('features: recorder honours the scope, skips abstract methods, releases on 
   assert.ok(sentOf('status').some(s => s.k === 'recorder' && s.on === false));
 });
 
-test('features: monitor hooks TLS exports, logs traffic, and really detaches', () => {
+test('features: monitor captures SSL_read/write plaintext as bounded hex+ASCII and detaches', () => {
   world();
   assert.throws(() => features.monitor(true), /nothing to hook/);          // no TLS library, no URL class
   host.memory = Buffer.from('GET /index HTTP/1.1\r\n'.padEnd(64, '\0'));
@@ -568,32 +568,316 @@ test('features: monitor hooks TLS exports, logs traffic, and really detaches', (
   setBuiltin('java.net.URL', { openConnection: { overload: () => urlOv } });
   const syms = { SSL_write: new Ptr(0x7001, 'w'), SSL_read: new Ptr(0x7002, 'r'), SSL_get_fd: new Ptr(0x7003, 'fd') };
   host.modules.push(
-    { name: 'libssl.so', findExportByName: n => syms[n] || null, enumerateSymbols: () => [] },
-    { name: 'libc.so', findExportByName: () => null, enumerateSymbols: () => [] });
+    { name: 'libssl.so', base: new Ptr(0x6000), findExportByName: n => syms[n] || null, enumerateSymbols: () => [] },
+    { name: 'libc.so', base: new Ptr(0x8000), findExportByName: () => null, enumerateSymbols: () => [] });
   features.monitor(true);
   assert.equal(host.attached.length, 2);
   assert.ok(urlOv.implementation);
   const [wr, rd] = host.attached;
   wr.cb.onEnter([new Ptr(1), buf, { toInt32: () => 19 }]);
+  wr.cb.onLeave({ toInt32: () => 19 });
   let l = sentOf('log').at(-1);
   assert.equal(l.ch, 'monitor');
-  assert.equal(l.text, 'TLS write fd=0 len=19');
-  assert.match(l.preview, /^GET \/index HTTP/);
+  assert.match(l.text, /^TLS write SSL_write fd=0 len=19 captured=19/);
+  assert.match(l.preview, /47 45 54 20 2f 69 6e 64 65 78/); // exact hex bytes
+  assert.match(l.preview, /GET \/index/);                               // printable ASCII column
   const call = {};
   rd.cb.onEnter.call(call, [new Ptr(1), buf, {}]);
   rd.cb.onLeave.call(call, { toInt32: () => 10 });
-  assert.equal(sentOf('log').at(-1).text, 'TLS read fd=0 len=10');
-  rd.cb.onLeave.call(call, { toInt32: () => -1 });                         // failed read: no log
-  assert.equal(sentOf('log').at(-1).text, 'TLS read fd=0 len=10');
+  assert.match(sentOf('log').at(-1).text, /^TLS read SSL_read fd=0 len=10/);
+  const last = sentOf('log').at(-1).preview;
+  rd.cb.onLeave.call(call, { toInt32: () => -1 });                         // failed read is diagnosed, never presented as payload
+  assert.notEqual(sentOf('log').at(-1).preview, last);
+  assert.match(sentOf('log').at(-1).preview, /No application plaintext bytes were transferred/);
   assert.equal(urlOv.implementation.call({ toString: () => 'http://x' }), 'conn');
   assert.equal(sentOf('log').at(-1).text, 'URL.openConnection http://x');
   features.monitor(true);
   assert.ok(sentOf('toast').some(t => /already running/.test(t.msg)));
   features.monitor(false);
-  assert.ok(host.attached.every(x => x.detached));                         // Interceptor.detach() does not exist
+  assert.ok(host.attached.every(x => x.detached));
   assert.equal(urlOv.implementation, null);
   features.monitor(false);
   assert.ok(sentOf('status').some(s => s.k === 'monitor' && s.on === false));
+});
+
+test('features: monitor supports SSL_read_ex / SSL_write_ex byte counts', () => {
+  world();
+  host.memory = Buffer.alloc(0x3000);
+  host.memory.write('POST /submit', 0x1000, 'ascii');
+  host.memory.writeUInt32LE(10, 0x2000);
+  const symbols = {
+    SSL_write_ex: new Ptr(0x7101, 'write_ex'),
+    SSL_read_ex: new Ptr(0x7102, 'read_ex'),
+    SSL_get_fd: new Ptr(0x7103, 'fd')
+  };
+  host.modules.push({ name: 'libssl.so', base: new Ptr(0x6100),
+    findExportByName: n => symbols[n] || null, enumerateSymbols: () => [] });
+  features.monitor(true);
+  assert.equal(host.attached.length, 2);
+  const write = host.attached.find(x => x.addr.name === 'write_ex');
+  const read = host.attached.find(x => x.addr.name === 'read_ex');
+  write.cb.onEnter([new Ptr(7), new Ptr(BASE + 0x1000), new Ptr(13), new Ptr(BASE + 0x2000)]);
+  write.cb.onLeave(new Ptr(1));
+  let e = sentOf('log').at(-1);
+  assert.match(e.text, /TLS write SSL_write_ex .*len=10 captured=10/);
+  assert.match(e.preview, /50 4f 53 54 20 2f 73 75 62 6d/);
+
+  host.memory.write('OK!', 0x1100, 'ascii');
+  host.memory.writeUInt32LE(3, 0x2010);
+  read.cb.onEnter([new Ptr(7), new Ptr(BASE + 0x1100), new Ptr(128), new Ptr(BASE + 0x2010)]);
+  read.cb.onLeave(new Ptr(1));
+  e = sentOf('log').at(-1);
+  assert.match(e.text, /TLS read SSL_read_ex .*len=3 captured=3/);
+  assert.match(e.preview, /4f 4b 21/);
+  features.monitor(false);
+  assert.ok(host.attached.every(x => x.detached));
+});
+
+test('features: Conscrypt fallback captures direct-buffer and heap ByteBuffer paths by return count', () => {
+  world();
+  host.memory = Buffer.alloc(0x3000);
+  host.memory.write('DIRECT!!', 0x1000, 'ascii');
+  const nativeOverload = (types, original) => {
+    let implementation = null;
+    return {
+      argumentTypes: types.map(className => ({ className })),
+      get implementation() { return implementation; },
+      set implementation(fn) { implementation = fn; },
+      call(self, ...args) { return original.apply(self, args); }
+    };
+  };
+  const directWrite = nativeOverload(
+    ['long', 'org.conscrypt.NativeSsl', 'long', 'int', 'org.conscrypt.SSLHandshakeCallbacks'],
+    (ssl, holder, address, length, callbacks) => 5);
+  const heapRead = nativeOverload(
+    ['long', '[B', 'int', 'int', 'org.conscrypt.SSLHandshakeCallbacks'],
+    (ssl, bytes, offset, length, callbacks) => { bytes[offset] = 0x4f; bytes[offset + 1] = 0x4b; bytes[offset + 2] = 0x21; return 3; });
+  const NativeCrypto = {
+    ENGINE_SSL_write_direct: { overloads: [directWrite] },
+    ENGINE_SSL_read_heap: { overloads: [heapRead] }
+  };
+  setBuiltin('com.android.org.conscrypt.NativeCrypto', NativeCrypto);
+  const urlOv = Object.assign(function () { return 'conn'; }, { implementation: null });
+  setBuiltin('java.net.URL', { openConnection: { overload: () => urlOv } });
+  features.monitor(true);
+  assert.ok(directWrite.implementation);
+  assert.ok(heapRead.implementation);
+
+  directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 8, {});
+  let e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_write_direct/.test(x.text)).at(-1);
+  assert.match(e.text, /len=5 captured=5/);
+  assert.match(e.preview, /44 49 52 45 43/); // DIRECT
+
+  const bytes = new Array(16).fill(0);
+  heapRead.implementation.call({}, '8738', bytes, 2, 8, {});
+  e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_read_heap/.test(x.text)).at(-1);
+  assert.match(e.text, /len=3 captured=3/);
+  assert.match(e.preview, /4f 4b 21/);
+  features.monitor(false);
+  assert.equal(directWrite.implementation, null);
+  assert.equal(heapRead.implementation, null);
+});
+
+test('features: Conscrypt Java and native TLS boundaries deduplicate by thread and session', () => {
+  world();
+  host.memory = Buffer.alloc(0x3000);
+  host.memory.write('HELLO', 0x1000, 'ascii');
+  const symbols = { SSL_write: new Ptr(0x7141, 'SSL_write'), SSL_get_fd: new Ptr(0x7142, 'SSL_get_fd'), SSL_get_error: new Ptr(0x7143, 'SSL_get_error') };
+  host.nativeReturn.SSL_get_fd = 63;
+  host.nativeReturn.SSL_get_error = 2;
+  let nativeWriteResult = 5;
+  host.modules.push({ name: 'libssl.so', base: new Ptr(0x6140),
+    findExportByName: n => symbols[n] || null, enumerateSymbols: () => [] });
+  const nativeOverload = (types, original) => {
+    let implementation = null;
+    return {
+      argumentTypes: types.map(className => ({ className })),
+      get implementation() { return implementation; },
+      set implementation(fn) { implementation = fn; },
+      call(self, ...args) { return original.apply(self, args); }
+    };
+  };
+  const directWrite = nativeOverload(
+    ['long', 'org.conscrypt.NativeSsl', 'long', 'int', 'org.conscrypt.SSLHandshakeCallbacks'],
+    (ssl, holder, address, length) => {
+      const h = host.attached.find(x => x.addr.name === 'SSL_write');
+      const ctx = {};
+      h.cb.onEnter.call(ctx, [new Ptr(0x2222), new Ptr(BASE + 0x1000), new Ptr(5)]);
+      h.cb.onLeave.call(ctx, new Ptr(nativeWriteResult));
+      return nativeWriteResult;
+    });
+  setBuiltin('com.android.org.conscrypt.NativeCrypto', {
+    ENGINE_SSL_write_direct: { overloads: [directWrite] }
+  });
+  features.monitor(true);
+  assert.ok(directWrite.implementation, 'Conscrypt hook stays active beside native hooks');
+  directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 5, {});
+  const events = sentOf('log').filter(x => x.ch === 'monitor' && /TLS write/.test(x.text));
+  assert.equal(events.length, 1);
+  assert.match(events[0].text, /transport=OpenSSL-compatible/);
+  assert.match(events[0].text, /module=libssl\.so/);
+  assert.match(events[0].text, /fd=63/);
+  assert.match(events[0].preview, /48 45 4c 4c 4f/);
+  nativeWriteResult = -1;
+  directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 5, {});
+  const failedEvents = sentOf('log').filter(x => x.ch === 'monitor' && /TLS write/.test(x.text));
+  assert.equal(failedEvents.length, 2);
+  assert.match(failedEvents[1].text, /ssl_error=2:WANT_READ/);
+  assert.match(failedEvents[1].preview, /SSL_get_error=2 \(WANT_READ\)/);
+  features.monitor(false);
+  assert.equal(directWrite.implementation, null);
+  assert.ok(host.attached.every(x => x.detached));
+});
+
+test('features: TLS capture is capped at 4 KiB and rate-limited to 96 events per second', () => {
+  world();
+  host.memory = Buffer.alloc(0x6000, 0x41);
+  const symbols = { SSL_write: new Ptr(0x7131, 'SSL_write') };
+  host.modules.push({ name: 'libssl.so', base: new Ptr(0x6130),
+    findExportByName: n => symbols[n] || null, enumerateSymbols: () => [] });
+  features.monitor(true);
+  const write = host.attached.find(x => x.addr.name === 'SSL_write');
+  assert.ok(write);
+  for (let i = 0; i < 100; i++) {
+    const ctx = {};
+    write.cb.onEnter.call(ctx, [new Ptr(0x777), new Ptr(BASE + 0x1000), new Ptr(8192)]);
+    write.cb.onLeave.call(ctx, new Ptr(8192));
+  }
+  const events = sentOf('log').filter(x => x.ch === 'monitor' && /^TLS write/.test(x.text));
+  assert.equal(events.length, 96);
+  assert.match(events[0].text, /len=8192 captured=4096/);
+  assert.match(events[0].preview, /captured=4096\/8192 \(truncated\)/);
+  assert.match(events[0].preview, /0000  41 41 41 41/);
+  features.monitor(false);
+  assert.ok(host.attached.every(x => x.detached));
+});
+
+test('features: monitor reports TLS errors and deduplicates nested native wrappers', () => {
+  world();
+  host.memory = Buffer.alloc(0x4000);
+  host.memory.write('DATA1234', 0x1000, 'ascii');
+  host.nativeReturn.SSL_get_error = 2; // SSL_ERROR_WANT_READ
+  const symbols = {
+    SSL_write: new Ptr(0x7151, 'SSL_write'),
+    SSL_write_ex: new Ptr(0x7152, 'SSL_write_ex'),
+    SSL_read: new Ptr(0x7153, 'SSL_read'),
+    SSL_get_error: new Ptr(0x7154, 'SSL_get_error')
+  };
+  host.modules.push({ name: 'libssl.so', base: new Ptr(0x6150),
+    findExportByName: n => symbols[n] || null, enumerateSymbols: () => [] });
+  features.monitor(true);
+  const write = host.attached.find(x => x.addr.name === 'SSL_write');
+  const writeEx = host.attached.find(x => x.addr.name === 'SSL_write_ex');
+  const read = host.attached.find(x => x.addr.name === 'SSL_read');
+
+  const outer = {};
+  const inner = {};
+  write.cb.onEnter.call(outer, [new Ptr(9), new Ptr(BASE + 0x1000), new Ptr(8)]);
+  writeEx.cb.onEnter.call(inner, [new Ptr(9), new Ptr(BASE + 0x1000), new Ptr(8), new Ptr(BASE + 0x2000)]);
+  host.memory.writeUInt32LE(8, 0x2000);
+  writeEx.cb.onLeave.call(inner, new Ptr(1));
+  write.cb.onLeave.call(outer, new Ptr(8));
+  assert.equal(sentOf('log').filter(x => x.ch === 'monitor' && /TLS write/.test(x.text)).length, 1);
+
+  const readCall = {};
+  read.cb.onEnter.call(readCall, [new Ptr(9), new Ptr(BASE + 0x1100), new Ptr(32)]);
+  read.cb.onLeave.call(readCall, { toInt32: () => -1 });
+  const failure = sentOf('log').at(-1);
+  assert.match(failure.text, /result=-1 ssl_error=2:WANT_READ/);
+  assert.match(failure.preview, /SSL_get_error=2 \(WANT_READ\)/);
+  assert.ok(host.nativeCalls.some(x => x[0] === 'SSL_get_error' && x[2] === -1));
+  features.monitor(false);
+});
+
+test('features: monitor observes TLS libraries loaded after Start', async () => {
+  world();
+  const urlOv = Object.assign(function () { return 'conn'; }, { implementation: null });
+  setBuiltin('java.net.URL', { openConnection: { overload: () => urlOv } });
+  features.monitor(true); // no native module is present yet, URL hook keeps monitor active
+  const syms = { SSL_write: new Ptr(0x7201, 'late_write'), SSL_read: new Ptr(0x7202, 'late_read') };
+  const mod = { name: 'libcustomssl.so', base: new Ptr(0x6200),
+    findExportByName: n => syms[n] || null, enumerateSymbols: () => [] };
+  host.modules.push(mod);
+  host.moduleObserver.onAdded(mod);
+  await flush(20);
+  assert.equal(host.attached.length, 2);
+  assert.equal(sentOf('toast').some(t => /no supported TLS API exposed yet/.test(t.msg)), true);
+  host.modules.splice(host.modules.indexOf(mod), 1);
+  host.moduleObserver.onRemoved(mod);
+  await flush(20);
+  assert.ok(host.attached.every(x => x.detached));
+  features.monitor(false);
+});
+
+test('features: monitor supports wolfSSL, GnuTLS and mbedTLS API boundaries', () => {
+  world();
+  host.memory = Buffer.alloc(0x5000);
+  host.memory.write('WOLF!!', 0x1000, 'ascii');
+  host.memory.write('GNUTLS', 0x1100, 'ascii');
+  host.memory.write('MBED!!', 0x1200, 'ascii');
+  const symbols = {
+    wolfSSL_write: new Ptr(0x7301, 'wolfSSL_write'),
+    wolfSSL_read: new Ptr(0x7302, 'wolfSSL_read'),
+    wolfSSL_get_fd: new Ptr(0x7303, 'wolfSSL_get_fd'),
+    wolfSSL_get_error: new Ptr(0x7304, 'wolfSSL_get_error'),
+    gnutls_record_send: new Ptr(0x7311, 'gnutls_record_send'),
+    gnutls_record_recv: new Ptr(0x7312, 'gnutls_record_recv'),
+    gnutls_transport_get_int: new Ptr(0x7313, 'gnutls_transport_get_int'),
+    gnutls_strerror: new Ptr(0x7314, 'gnutls_strerror'),
+    mbedtls_ssl_write: new Ptr(0x7321, 'mbedtls_ssl_write'),
+    mbedtls_ssl_read: new Ptr(0x7322, 'mbedtls_ssl_read')
+  };
+  host.modules.push({ name: 'libtransport.so', base: new Ptr(0x6300),
+    findExportByName: n => symbols[n] || null, enumerateSymbols: () => [] });
+  features.monitor(true);
+  assert.equal(host.attached.length, 6);
+
+  const call = (name, args, result) => {
+    const h = host.attached.find(x => x.addr.name === name);
+    assert.ok(h, 'missing hook ' + name);
+    const ctx = {};
+    h.cb.onEnter.call(ctx, args);
+    h.cb.onLeave.call(ctx, new Ptr(result));
+  };
+  call('wolfSSL_write', [new Ptr(1), new Ptr(BASE + 0x1000), new Ptr(6)], 6);
+  call('gnutls_record_send', [new Ptr(2), new Ptr(BASE + 0x1100), new Ptr(6)], 6);
+  call('mbedtls_ssl_write', [new Ptr(3), new Ptr(BASE + 0x1200), new Ptr(6)], 6);
+  let events = sentOf('log').filter(x => x.ch === 'monitor' && /^TLS write/.test(x.text));
+  assert.equal(events.length, 3);
+  assert.ok(events.some(x => /transport=wolfSSL/.test(x.text) && /57 4f 4c 46/.test(x.preview)));
+  assert.ok(events.some(x => /transport=GnuTLS/.test(x.text) && /47 4e 55 54/.test(x.preview)));
+  assert.ok(events.some(x => /transport=mbedTLS/.test(x.text) && /4d 42 45 44/.test(x.preview)));
+
+  call('wolfSSL_read', [new Ptr(1), new Ptr(BASE + 0x1300), new Ptr(32)], 4);
+  call('gnutls_record_recv', [new Ptr(2), new Ptr(BASE + 0x1400), new Ptr(32)], 4);
+  call('mbedtls_ssl_read', [new Ptr(3), new Ptr(BASE + 0x1500), new Ptr(32)], 4);
+  events = sentOf('log').filter(x => x.ch === 'monitor' && /^TLS read/.test(x.text));
+  assert.equal(events.length, 3);
+  assert.ok(events.some(x => /transport=wolfSSL/.test(x.text)));
+  assert.ok(events.some(x => /transport=GnuTLS/.test(x.text)));
+  assert.ok(events.some(x => /transport=mbedTLS/.test(x.text)));
+
+  host.nativeReturn.wolfSSL_get_error = 3;
+  host.nativeReturn.gnutls_strerror = new Ptr(BASE + 0x3000, 'gnutls_error_text');
+  call('wolfSSL_read', [new Ptr(1), new Ptr(BASE + 0x1600), new Ptr(32)], -1);
+  let failure = sentOf('log').at(-1);
+  assert.match(failure.text, /transport=wolfSSL .*library_error=3/);
+  call('gnutls_record_recv', [new Ptr(2), new Ptr(BASE + 0x1700), new Ptr(32)], -12);
+  failure = sentOf('log').at(-1);
+  assert.match(failure.text, /transport=GnuTLS .*result=-12/);
+  assert.match(failure.text, /error=abort-text/);
+  call('gnutls_record_recv', [new Ptr(2), new Ptr(BASE + 0x1750), new Ptr(32)], 0);
+  failure = sentOf('log').at(-1);
+  assert.match(failure.text, /transport=GnuTLS .*result=0 .*error=EOF/);
+  call('mbedtls_ssl_read', [new Ptr(3), new Ptr(BASE + 0x1800), new Ptr(32)], -0x6900);
+  failure = sentOf('log').at(-1);
+  assert.match(failure.text, /transport=mbedTLS .*result=-26880 .*error=WANT_READ/);
+  call('mbedtls_ssl_read', [new Ptr(3), new Ptr(BASE + 0x1850), new Ptr(32)], 0);
+  failure = sentOf('log').at(-1);
+  assert.match(failure.text, /transport=mbedTLS .*result=0 .*error=UNCLEAN_EOF/);
+
+  features.monitor(false);
+  assert.ok(host.attached.every(x => x.detached));
 });
 
 test('features: publishFile streams into MediaStore; crash handler is installed once', () => {

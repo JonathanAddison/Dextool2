@@ -178,9 +178,16 @@ void showDetail(const LogEntry& e) {
 void drawStack(const std::vector<StackFrame>& st) {
   for (size_t i = 0; i < st.size(); i++) {
     ImGui::PushID((int)i);
-    ImGui::PushStyleColor(ImGuiCol_Text, typeCol("obj"));
-    if (ImGui::Selectable(st[i].s.c_str())) ui::openClass(st[i].c);
-    ImGui::PopStyleColor();
+    const bool javaClass = !st[i].c.empty() && st[i].c.find('.') != std::string::npos &&
+                           st[i].c.find('/') == std::string::npos && st[i].c.size() < 240 &&
+                           st[i].c.compare(st[i].c.size() > 3 ? st[i].c.size() - 3 : 0, 3, ".so") != 0;
+    if (javaClass) {
+      ImGui::PushStyleColor(ImGuiCol_Text, typeCol("obj"));
+      if (ImGui::Selectable(st[i].s.c_str())) ui::openClass(st[i].c);
+      ImGui::PopStyleColor();
+    } else {
+      ImGui::TextWrapped("%s", st[i].s.c_str());
+    }
     ImGui::PopID();
   }
 }
@@ -640,7 +647,7 @@ void tabMonitor() {
   if (ImGui::Button("Clear")) G.monitorLog.clear();
   ImGui::SameLine();
   ImGui::TextDisabled("%s", G.monitorOn ? "monitoring" : "stopped");
-  ImGui::TextDisabled("TLS plaintext (libraries exporting SSL_read/SSL_write) and URL opens, with the Java caller stack.");
+  ImGui::TextDisabled("TLS API-boundary payloads: OpenSSL/BoringSSL, wolfSSL, GnuTLS, mbedTLS and Conscrypt. Tap an event for hex + ASCII. Coverage depends on exported/native entry points.");
   drawLog("##ml", G.monitorLog, LogKind::Monitor, H(16));
 }
 
@@ -1048,22 +1055,25 @@ void drawMenu(ImGuiIO& io) {
 void drawDetail(ImGuiIO& io) {
   if (!g_detailShow) return;
   const float d = g_density.load();
-  ImGui::SetNextWindowSize(ImVec2(std::min(io.DisplaySize.x - 16.0f, 260.0f * d), std::min(io.DisplaySize.y - 60.0f, 200.0f * d)),
+  ImGui::SetNextWindowSize(ImVec2(std::min(io.DisplaySize.x - 16.0f, 360.0f * d), std::min(io.DisplaySize.y - 60.0f, 430.0f * d)),
                            ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowPos(ImVec2(8, 60.0f * d), ImGuiCond_FirstUseEver);
   if (g_detailFocus) { ImGui::SetNextWindowFocus(); g_detailFocus = false; }
   if (ImGui::Begin("Details", &g_detailShow)) {
+    const float footer = ImGui::GetFrameHeightWithSpacing() + 8.0f * d;
+    ImGui::BeginChild("##detail-content", ImVec2(-FLT_MIN, std::max(40.0f, ImGui::GetContentRegionAvail().y - footer)), true,
+                      ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::TextWrapped("%s", g_detail.text.c_str());
     if (!g_detail.preview.empty()) {
       ImGui::Separator();
-      ImGui::TextWrapped("%s", g_detail.preview.c_str());
+      ImGui::TextUnformatted(g_detail.preview.c_str());
     }
     if (!g_detail.stack.empty()) {
       ImGui::Separator();
-      ImGui::TextDisabled("caller stack (tap to open the class)");
+      ImGui::TextDisabled("caller stack (Java frames are clickable; native frames are informational)");
       drawStack(g_detail.stack);
     }
-    ImGui::Separator();
+    ImGui::EndChild();
     if (ImGui::Button("Copy text")) copyText(g_detail.preview.empty() ? g_detail.text : g_detail.text + "\n" + g_detail.preview);
     ImGui::SameLine();
     if (ImGui::Button("Close")) g_detailShow = false;

@@ -11,6 +11,7 @@ export class Ptr {
   isNull() { return this.a === 0; }
   readU8() { return host.memory[this.a - BASE]; }
   readU32() { return host.memory.readUInt32LE(this.a - BASE); }
+  readU64() { return { toString: () => host.memory.readBigUInt64LE(this.a - BASE).toString() }; }
   readCString() { return 'abort-text'; }
   readByteArray(n) {
     const off = this.a - BASE;
@@ -29,7 +30,8 @@ export const host = {
   ranges: [],
   modules: [],
   nativeReturn: {},        // name -> value returned by the fake Dextool native-library exports
-  wantText: false
+  wantText: false,
+  moduleObserver: null
 };
 
 export function resetHost() {
@@ -41,6 +43,7 @@ export function resetHost() {
   host.memory = Buffer.alloc(0);
   host.nativeReturn = {};
   host.wantText = false;
+  host.moduleObserver = null;
 }
 export function sentOf(t) { return host.sent.filter(s => s.msg.t === t).map(s => s.msg); }
 
@@ -51,9 +54,20 @@ globalThis.send = (msg, data) => {
 globalThis.recv = (type, cb) => { host.recv.set(type, cb); };
 
 globalThis.Process = {
+  pointerSize: 4,
   getCurrentThreadId: () => 1,
   enumerateRanges: () => host.ranges,
-  enumerateModules: () => host.modules
+  enumerateModules: () => host.modules,
+  attachModuleObserver(callbacks) {
+    host.moduleObserver = callbacks;
+    for (const m of host.modules) if (callbacks.onAdded) callbacks.onAdded(m);
+    return { detach() { if (host.moduleObserver === callbacks) host.moduleObserver = null; } };
+  }
+};
+
+globalThis.ptr = value => {
+  const s = String(value);
+  return new Ptr(/^0x/i.test(s) ? parseInt(s, 16) : Number(s));
 };
 
 globalThis.Module = {
