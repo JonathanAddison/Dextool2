@@ -98,3 +98,27 @@ For a real capture, start Monitor before generating the target app's traffic. Ta
 its payload. Interpret `captured < len` as a deliberately truncated capture or an unreadable portion,
 not as a complete body. Compare read and write events by `fd`, `ssl` and `tid` only within the same
 process run; descriptors and pointer values may be reused.
+
+
+## Safe native metadata strings
+
+SNI, TLS version and cipher names are native NUL-terminated ASCII strings. Do
+not call Frida `NativePointer.readCString(limit)` as though `limit` were a
+maximum scan length: its optional argument is an exact byte count. Reading a
+fixed 128 bytes can include adjacent native memory after the first NUL and
+pollute the event with unrelated strings. The monitor now reads one byte at a
+time, stops at the first NUL, requires termination within a small bound, rejects
+non-printable/non-ASCII metadata, and validates each field according to its
+expected grammar. If any check fails, the metadata field is omitted rather than
+reported with guessed or concatenated content.
+
+## Capture interpretation: HTTP/2 and WebSocket
+
+TLS API hooks expose application bytes at the TLS boundary, but those bytes may
+still contain higher-level framing. WebSocket client frames are masked and need
+unmasking before the Socket.IO/Engine.IO packet can be interpreted. HTTP/2
+payloads begin with 9-byte frame headers; HEADERS field blocks require HPACK
+state to decode correctly. DATA payloads may be content-encoded (for example,
+GZIP). Raw TLS capture and protocol decoding are therefore separate layers.
+The current TLS monitor records the exact bounded bytes and metadata; it does
+not claim that every WebSocket, HPACK, or compressed body has been decoded.

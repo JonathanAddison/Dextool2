@@ -136,9 +136,44 @@ function makeNative(mod, name, ret, args) {
   catch (e) { return null; }
 }
 
+// Read a bounded NUL-terminated C string without passing `limit` as the
+// readCString(size) argument. In Frida, size means an exact byte count, not
+// a maximum scan length; using readCString(128) can therefore append adjacent
+// memory (including unrelated strings) after the first NUL byte.
 function safeCString(p, limit = 128) {
-  try { return isNull(p) ? '' : str(p.readCString(limit)).replace(/[\r\n\0]/g, ''); }
-  catch (e) { return ''; }
+  try {
+    if (isNull(p) || typeof p.add !== 'function') return '';
+    const max = Math.min(256, Math.max(1, boundedInt(limit, 256)));
+    let value = '';
+    let terminated = false;
+    for (let i = 0; i < max; i++) {
+      const byte = p.add(i).readU8();
+      if (!Number.isInteger(byte)) return '';
+      if (byte === 0) { terminated = true; break; }
+      // These metadata values (SNI, TLS version and cipher name) are ASCII.
+      // Reject non-ASCII/control bytes instead of leaking adjacent memory into
+      // the event text or mislabelling arbitrary bytes as connection metadata.
+      if (byte < 0x20 || byte > 0x7e) return '';
+      value += String.fromCharCode(byte);
+    }
+    return terminated ? value : '';
+  } catch (e) { return ''; }
+}
+
+function validSni(value) {
+  if (!value || value.length > 253) return false;
+  const host = value.endsWith('.') ? value.slice(0, -1) : value;
+  if (!host || host.length > 253) return false;
+  return host.split('.').every(label => label.length > 0 && label.length <= 63 &&
+    /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label));
+}
+
+function validTlsVersion(value) {
+  return /^(?:TLS|DTLS)v[0-9]+(?:\.[0-9]+)?$/.test(value);
+}
+
+function validCipherName(value) {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
 }
 
 function copyBytes(p, length) {
@@ -214,12 +249,25 @@ function makeModuleMeta(mod) {
 function connectionMeta(ssl, metaFns) {
   const out = { fd: -1, host: '', version: '', cipher: '' };
   try { if (metaFns.getFd) out.fd = metaFns.getFd(ssl); } catch (e) { /* optional metadata */ }
-  try { if (metaFns.getSni) out.host = safeCString(metaFns.getSni(ssl, SSL_NAME_TYPE_HOST)); } catch (e) { /* optional metadata */ }
-  try { if (metaFns.getVersion) out.version = safeCString(metaFns.getVersion(ssl)); } catch (e) { /* optional metadata */ }
+  try {
+    if (metaFns.getSni) {
+      const value = safeCString(metaFns.getSni(ssl, SSL_NAME_TYPE_HOST));
+      if (validSni(value)) out.host = value;
+    }
+  } catch (e) { /* optional metadata */ }
+  try {
+    if (metaFns.getVersion) {
+      const value = safeCString(metaFns.getVersion(ssl));
+      if (validTlsVersion(value)) out.version = value;
+    }
+  } catch (e) { /* optional metadata */ }
   try {
     if (metaFns.getCipher && metaFns.cipherName) {
       const c = metaFns.getCipher(ssl);
-      if (!isNull(c)) out.cipher = safeCString(metaFns.cipherName(c));
+      if (!isNull(c)) {
+        const value = safeCString(metaFns.cipherName(c));
+        if (validCipherName(value)) out.cipher = value;
+      }
     }
   } catch (e) { /* optional metadata */ }
   return out;

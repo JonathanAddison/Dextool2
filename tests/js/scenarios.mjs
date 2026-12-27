@@ -559,6 +559,44 @@ test('features: recorder honours the scope, skips abstract methods, releases on 
   assert.ok(sentOf('status').some(s => s.k === 'recorder' && s.on === false));
 });
 
+test('features: TLS metadata reads stop at NUL and reject adjacent memory', () => {
+  world();
+  host.memory = Buffer.alloc(0x3000);
+  host.memory.write('wss.speh.ir\0Vazir FD-WOL\0adjacent', 0x1000, 'ascii');
+  host.memory.write('TLSv1.2\0HIGH\0FIPS\0unrelated', 0x1100, 'ascii');
+  host.memory.write('ECDHE-ECDSA-AES128-GCM-SHA256\0TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256', 0x1200, 'ascii');
+  host.memory.write('ABC', 0x1300, 'ascii');
+  const symbols = {
+    SSL_write: new Ptr(0x7001, 'SSL_write'),
+    SSL_get_fd: new Ptr(0x7002, 'SSL_get_fd'),
+    SSL_get_servername: new Ptr(0x7003, 'SSL_get_servername'),
+    SSL_get_version: new Ptr(0x7004, 'SSL_get_version'),
+    SSL_get_current_cipher: new Ptr(0x7005, 'SSL_get_current_cipher'),
+    SSL_CIPHER_get_name: new Ptr(0x7006, 'SSL_CIPHER_get_name')
+  };
+  Object.assign(host.nativeReturn, {
+    SSL_get_fd: 55,
+    SSL_get_servername: new Ptr(BASE + 0x1000),
+    SSL_get_version: new Ptr(BASE + 0x1100),
+    SSL_get_current_cipher: new Ptr(BASE + 0x1200),
+    SSL_CIPHER_get_name: new Ptr(BASE + 0x1200)
+  });
+  host.modules.push({ name: 'libssl.so', base: new Ptr(0x6000),
+    findExportByName: n => symbols[n] || null, enumerateSymbols: () => [] });
+  features.monitor(true);
+  const write = host.attached.find(x => x.addr.name === 'SSL_write');
+  assert.ok(write);
+  const ctx = {};
+  write.cb.onEnter.call(ctx, [new Ptr(1), new Ptr(BASE + 0x1300), new Ptr(3)]);
+  write.cb.onLeave.call(ctx, new Ptr(3));
+  const event = sentOf('log').at(-1);
+  assert.match(event.text, /sni=wss\.speh\.ir/);
+  assert.match(event.text, /version=TLSv1\.2/);
+  assert.match(event.text, /cipher=ECDHE-ECDSA-AES128-GCM-SHA256/);
+  assert.doesNotMatch(event.text, /Vazir|HIGH|FIPS|TLS_ECDHE_ECDSA/);
+  features.monitor(false);
+});
+
 test('features: monitor captures SSL_read/write plaintext as bounded hex+ASCII and detaches', () => {
   world();
   assert.throws(() => features.monitor(true), /nothing to hook/);          // no TLS library, no URL class
@@ -858,6 +896,7 @@ test('features: monitor supports wolfSSL, GnuTLS and mbedTLS API boundaries', ()
   assert.ok(events.some(x => /transport=mbedTLS/.test(x.text)));
 
   host.nativeReturn.wolfSSL_get_error = 3;
+  host.memory.write('abort-text\0', 0x3000, 'ascii');
   host.nativeReturn.gnutls_strerror = new Ptr(BASE + 0x3000, 'gnutls_error_text');
   call('wolfSSL_read', [new Ptr(1), new Ptr(BASE + 0x1600), new Ptr(32)], -1);
   let failure = sentOf('log').at(-1);
