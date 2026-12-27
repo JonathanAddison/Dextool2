@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Inject libtool.so into any APK.
+"""Inject Dextool into a standalone APK.
 
 Decompiles the APK with apktool, finds its launcher activity, adds
-System.loadLibrary("tool") to the top of that activity's onCreate (by editing
+System.loadLibrary("dextool") to the top of that activity's onCreate (by editing
 the smali directly - no recompilation of the rest of the app is needed),
-copies libtool.so into lib/<abi>/, rebuilds, aligns and signs the APK.
+copies the build's libtool.so into lib/<abi>/libdextool.so, rebuilds, aligns,
+signs and verifies the APK.
 
 Requires on PATH: apktool, zipalign, apksigner, keytool (all ship with the
 Android SDK command-line tools / build-tools; apktool is separate, see
@@ -14,8 +15,12 @@ Usage:
     python3 inject.py app.apk --libs ./libs --out patched.apk
 
 `--libs` must contain arm64-v8a/libtool.so and/or armeabi-v7a/libtool.so (or the CI artifact
-names libtool-arm64-v8a.so / libtool-armeabi-v7a.so). If the app already ships native libraries
-only the matching ABIs are added.
+names libtool-arm64-v8a.so / libtool-armeabi-v7a.so). The APK receives them as libdextool.so.
+If the app already ships native libraries only matching ABIs are added. Use --device-abi
+armeabi-v7a for a 32-bit ARM device, or arm64-v8a for a 64-bit ARM device.
+
+The output is re-signed with the supplied keystore. It cannot update an already-installed copy
+signed by the original publisher unless you possess and use that original signing key.
 """
 import argparse
 import glob
@@ -30,6 +35,11 @@ import xml.etree.ElementTree as ET
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 ANDROID_NAME = "{%s}name" % ANDROID_NS
 ANDROID_TARGET = "{%s}targetActivity" % ANDROID_NS
+ANDROID_SHARED_USER_ID = "{%s}sharedUserId" % ANDROID_NS
+ANDROID_MIN_SDK = "{%s}minSdkVersion" % ANDROID_NS
+ANDROID_MAX_SDK = "{%s}maxSdkVersion" % ANDROID_NS
+ANDROID_IS_SPLIT_REQUIRED = "{%s}isSplitRequired" % ANDROID_NS
+APK_LIB_NAME = "libdextool.so"   # avoid colliding with an app's own, generic libtool.so
 
 REQUIRED_TOOLS = ("apktool", "zipalign", "apksigner", "keytool")
 
@@ -104,6 +114,40 @@ def find_launcher_activity(manifest_path):
     return pkg, qualify(launcher, pkg)
 
 
+def validate_install_constraints(manifest_path, device_api=None):
+    """Return minSdkVersion and reject APK shapes that cannot be safely repacked alone."""
+    root = ET.parse(manifest_path).getroot()
+    split_name = root.get("split")
+    if split_name:
+        fail("input is a split APK (split=%s); provide a standalone/universal APK or the complete split set" % split_name)
+    app = root.find("application")
+    split_required = app.get(ANDROID_IS_SPLIT_REQUIRED, "false").lower() if app is not None else "false"
+    if split_required == "true":
+        fail("base APK declares android:isSplitRequired=true; provide a universal APK or the complete split set")
+    shared_user = root.get(ANDROID_SHARED_USER_ID)
+    if shared_user:
+        fail("manifest declares android:sharedUserId=%s; re-signing with a different certificate is incompatible" % shared_user)
+    uses = root.find("uses-sdk")
+    raw_min = uses.get(ANDROID_MIN_SDK, "1") if uses is not None else "1"
+    try:
+        min_sdk = int(raw_min)
+    except (TypeError, ValueError):
+        fail("unsupported non-numeric minSdkVersion %r; resolve the SDK codename before repacking" % raw_min)
+    if min_sdk < 1:
+        fail("invalid minSdkVersion: %s" % min_sdk)
+    if device_api is not None and min_sdk > device_api:
+        fail("APK requires Android API %d but target device is API %d" % (min_sdk, device_api))
+    raw_max = uses.get(ANDROID_MAX_SDK) if uses is not None else None
+    if device_api is not None and raw_max is not None:
+        try:
+            max_sdk = int(raw_max)
+        except (TypeError, ValueError):
+            fail("unsupported non-numeric maxSdkVersion %r" % raw_max)
+        if device_api > max_sdk:
+            fail("APK maxSdkVersion is %d but target device is API %d" % (max_sdk, device_api))
+    return min_sdk
+
+
 def smali_path_for(decoded_dir, class_name):
     rel = class_name.replace(".", os.sep) + ".smali"
     # Multidex output splits classes across smali/, smali_classes2/, smali_classes3/, ...
@@ -114,7 +158,7 @@ def smali_path_for(decoded_dir, class_name):
     return candidates[0]
 
 
-LOAD_LIB = ('    const-string v0, "tool"\n'
+LOAD_LIB = ('    const-string v0, "dextool"\n'
             '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n')
 
 ONCREATE_RE = re.compile(r'^\.method[^\n]*\sonCreate\(Landroid/os/Bundle;\)V[^\n]*\n(.*?)^\.end method', re.S | re.M)
@@ -184,13 +228,18 @@ def find_lib(libs_dir, abi):
     return None
 
 
-def copy_libs(libs_dir, decoded_dir):
+def copy_libs(libs_dir, decoded_dir, required_abi=None):
     available = [(abi, find_lib(libs_dir, abi)) for abi in ABIS if find_lib(libs_dir, abi)]
     if not available:
         fail("no libtool.so for %s found in %s (expected <abi>/libtool.so or libtool-<abi>.so)"
              % (" / ".join(ABIS), libs_dir))
+    if required_abi and required_abi not in dict(available):
+        fail("no libtool binary for requested device ABI %s" % required_abi)
     lib_root = os.path.join(decoded_dir, "lib")
-    shipped = set(os.listdir(lib_root)) if os.path.isdir(lib_root) else set()
+    shipped = {x for x in os.listdir(lib_root) if os.path.isdir(os.path.join(lib_root, x))} if os.path.isdir(lib_root) else set()
+    if required_abi and shipped and required_abi not in shipped:
+        fail("APK contains native libraries only for %s; it cannot run on requested ABI %s"
+             % (", ".join(sorted(shipped)), required_abi))
     if shipped:
         # Adding an ABI folder the app does not have makes Android pick it on matching devices and
         # then the app's own native libraries are missing there.
@@ -206,19 +255,49 @@ def copy_libs(libs_dir, decoded_dir):
     for abi, so in available:
         dst_dir = os.path.join(lib_root, abi)
         os.makedirs(dst_dir, exist_ok=True)
-        shutil.copy(so, os.path.join(dst_dir, "libtool.so"))
+        destination = os.path.join(dst_dir, APK_LIB_NAME)
+        if os.path.exists(destination):
+            fail("target APK already contains %s for %s; refusing to overwrite an app-owned or previously injected library"
+                 % (APK_LIB_NAME, abi))
+        shutil.copy(so, destination)
     return [abi for abi, _ in available]
 
 
 def force_extract_native_libs(manifest_path):
-    """Apps built with extractNativeLibs="false" need uncompressed, page-aligned .so files;
-    the library apktool adds would be compressed. Extraction at install time avoids the problem."""
+    """Force PackageManager extraction so apktool may safely compress injected .so files.
+
+    AGP versions differ in the default for an omitted extractNativeLibs attribute. Writing
+    true explicitly avoids relying on the original build system's implicit default.
+    """
     text = open(manifest_path, encoding="utf-8").read()
-    new, n = re.subn(r'(android:extractNativeLibs\s*=\s*")false(")', r"\1true\2", text)
-    if n:
-        open(manifest_path, "w", encoding="utf-8").write(new)
-        print('manifest: extractNativeLibs "false" -> "true"')
-    return n > 0
+    attr = re.compile(r'android:extractNativeLibs\s*=\s*"(true|false)"', re.I)
+    match = attr.search(text)
+    if match:
+        if match.group(1).lower() == "true":
+            return False
+        new = text[:match.start(1)] + "true" + text[match.end(1):]
+        message = 'manifest: extractNativeLibs "false" -> "true"'
+    else:
+        new, n = re.subn(r'(<application\b)', r'\1 android:extractNativeLibs="true"', text, count=1)
+        if n != 1:
+            fail("could not find <application> to set android:extractNativeLibs=true")
+        message = 'manifest: added extractNativeLibs="true"'
+    open(manifest_path, "w", encoding="utf-8").write(new)
+    print(message)
+    return True
+
+
+def clear_test_only(manifest_path):
+    """Allow a repackaged debug/test APK to install through the normal package installer."""
+    text = open(manifest_path, encoding="utf-8").read()
+    attr = re.compile(r'android:testOnly\s*=\s*"(true|false)"', re.I)
+    match = attr.search(text)
+    if not match or match.group(1).lower() == "false":
+        return False
+    new = text[:match.start(1)] + "false" + text[match.end(1):]
+    open(manifest_path, "w", encoding="utf-8").write(new)
+    print('manifest: testOnly "true" -> "false"')
+    return True
 
 
 def ensure_keystore(ks_path, ks_pass):
@@ -238,6 +317,8 @@ def main():
     ap.add_argument("--ks", default=os.path.expanduser("~/.android/debug.keystore"),
                      help="keystore to sign with (generated if missing)")
     ap.add_argument("--ks-pass", default="android", help="keystore/key password")
+    ap.add_argument("--device-abi", choices=ABIS, help="validate compatibility for a specific device ABI")
+    ap.add_argument("--device-api", type=int, help="Android API level of the target device (e.g. 27 for Android 8.1)")
     ap.add_argument("--keep-work", action="store_true", help="keep the temporary working directory (for debugging)")
     args = ap.parse_args()
 
@@ -245,6 +326,10 @@ def main():
         fail("no such file: " + args.apk)
     if not os.path.isdir(args.libs):
         fail("no such directory: " + args.libs)
+    if os.path.abspath(args.apk) == os.path.abspath(args.out):
+        fail("--out must not overwrite the input APK")
+    if args.device_api is not None and args.device_api < 1:
+        fail("--device-api must be a positive Android API level")
     check_tools()
 
     work = tempfile.mkdtemp(prefix="toolinject_")
@@ -254,13 +339,16 @@ def main():
 
         manifest_path = os.path.join(decoded, "AndroidManifest.xml")
         pkg, activity = find_launcher_activity(manifest_path)
+        min_sdk = validate_install_constraints(manifest_path, args.device_api)
         print("package:  " + pkg)
         print("activity: " + activity)
+        print("minSdk:   " + str(min_sdk))
 
         inject_load_library(smali_path_for(decoded, activity))
         force_extract_native_libs(manifest_path)
-        abis = copy_libs(args.libs, decoded)
-        print("bundled libtool.so for: " + ", ".join(abis))
+        clear_test_only(manifest_path)
+        abis = copy_libs(args.libs, decoded, args.device_abi)
+        print("bundled %s for: " % APK_LIB_NAME + ", ".join(abis))
 
         built = os.path.join(work, "built.apk")
         run(["apktool", "b", "-f", "-o", built, decoded])
@@ -269,9 +357,22 @@ def main():
         run(["zipalign", "-p", "-f", "4", built, aligned])
 
         ensure_keystore(args.ks, args.ks_pass)
-        run(["apksigner", "sign", "--ks", args.ks, "--ks-pass", "pass:" + args.ks_pass,
-             "--key-pass", "pass:" + args.ks_pass, "--out", args.out, aligned])
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        os.makedirs(out_dir, exist_ok=True)
+        run(["apksigner", "sign", "--min-sdk-version", str(min_sdk),
+             "--v1-signing-enabled", "true", "--v2-signing-enabled", "true",
+             "--v3-signing-enabled", "false", "--ks", args.ks,
+             "--ks-pass", "pass:" + args.ks_pass, "--key-pass", "pass:" + args.ks_pass,
+             "--out", args.out, aligned])
+        # Verify the exact output that will be installed; never hand back an unverified APK.
+        run(["zipalign", "-c", "-v", "4", args.out])
+        run(["apksigner", "verify", "--verbose", "--print-certs", args.out])
         print("OK -> " + args.out)
+        print("NOTE: output is signed with %s. It cannot update the publisher-signed original unless this is the original signing key." % args.ks)
+        if args.device_abi:
+            print("DEVICE ABI: " + args.device_abi)
+        if args.device_api:
+            print("DEVICE API: " + str(args.device_api))
     finally:
         if args.keep_work:
             print("working directory kept at: " + work)

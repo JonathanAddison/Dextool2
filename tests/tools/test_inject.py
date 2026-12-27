@@ -132,6 +132,58 @@ with tempfile.TemporaryDirectory() as td:
     """)
     check("alias launcher resolves to targetActivity", inject.find_launcher_activity(p)[1] == "com.example.app.RealActivity")
 
+    # ---- manifest install constraints: split APKs and sharedUserId packages cannot be
+    # safely rebuilt/re-signed as an independent APK.
+    p = os.path.join(td, "split.xml")
+    write(p, """\
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app" split="config.arm64_v8a">
+          <uses-sdk android:minSdkVersion="26"/><application/>
+        </manifest>
+    """)
+    try:
+        inject.validate_install_constraints(p)
+        check("split APK is rejected", False)
+    except SystemExit:
+        check("split APK is rejected", True)
+
+    p = os.path.join(td, "split_required.xml")
+    write(p, """\
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app">
+          <uses-sdk android:minSdkVersion="26"/><application android:isSplitRequired="true"/>
+        </manifest>
+    """)
+    try:
+        inject.validate_install_constraints(p)
+        check("base APK requiring splits is rejected", False)
+    except SystemExit:
+        check("base APK requiring splits is rejected", True)
+
+    p = os.path.join(td, "shared.xml")
+    write(p, """\
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app" android:sharedUserId="com.example.shared">
+          <uses-sdk android:minSdkVersion="27"/><application/>
+        </manifest>
+    """)
+    try:
+        inject.validate_install_constraints(p)
+        check("sharedUserId package is rejected", False)
+    except SystemExit:
+        check("sharedUserId package is rejected", True)
+
+    p = os.path.join(td, "minsdk.xml")
+    write(p, """\
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app">
+          <uses-sdk android:minSdkVersion="26"/><application/>
+        </manifest>
+    """)
+    check("minSdkVersion is read for signature compatibility", inject.validate_install_constraints(p) == 26)
+    check("minSdkVersion passes matching API 27 device", inject.validate_install_constraints(p, 27) == 26)
+    try:
+        inject.validate_install_constraints(p, 25)
+        check("minimum SDK above device API is rejected", False)
+    except SystemExit:
+        check("minimum SDK above device API is rejected", True)
+
     # ---- qualify()
     check("qualify: leading dot", inject.qualify(".Foo", "com.x") == "com.x.Foo")
     check("qualify: already qualified", inject.qualify("com.other.Foo", "com.x") == "com.other.Foo")
@@ -162,6 +214,7 @@ with tempfile.TemporaryDirectory() as td:
     body0 = open(smali0).read()
     check("locals 0 bumped to 1", ".locals 1" in body0 and ".locals 0" not in body0)
     check("loadLibrary present after bump", "loadLibrary" in body0)
+    check("uses collision-resistant library name", 'const-string v0, "dextool"' in body0)
 
     # ---- inject_load_library: class has no onCreate at all (method must be synthesized)
     smaliNo = os.path.join(td, "none.smali")
@@ -259,7 +312,18 @@ with tempfile.TemporaryDirectory() as td:
     write(mf, """\
         <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="a.b"><application/></manifest>
     """)
-    check("absent attribute untouched", inject.force_extract_native_libs(mf) is False)
+    check("missing extractNativeLibs is set explicitly true", inject.force_extract_native_libs(mf) and 'extractNativeLibs="true"' in open(mf).read())
+    check("explicit true is idempotent", inject.force_extract_native_libs(mf) is False)
+
+    # ---- testOnly: make debug/test builds installable through the normal package installer
+    mf_test = os.path.join(td, "test_only.xml")
+    write(mf_test, """\
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="a.b">
+          <application android:testOnly="true"/>
+        </manifest>
+    """)
+    check("testOnly true is cleared", inject.clear_test_only(mf_test) and 'testOnly="false"' in open(mf_test).read())
+    check("testOnly false is idempotent", inject.clear_test_only(mf_test) is False)
 
     # ---- copy_libs: ABI selection and flat artifact names
     libs = os.path.join(td, "libs")
@@ -268,10 +332,23 @@ with tempfile.TemporaryDirectory() as td:
     os.makedirs(os.path.join(libs, "armeabi-v7a"))
     open(os.path.join(libs, "armeabi-v7a", "libtool.so"), "w").write("a32")
 
+    # ---- copy_libs: never overwrite a target app's pre-existing library with our name
+    dec_collision = os.path.join(td, "dec_collision")
+    os.makedirs(os.path.join(dec_collision, "lib", "armeabi-v7a"), exist_ok=True)
+    open(os.path.join(dec_collision, "lib", "armeabi-v7a", "libdextool.so"), "w").write("app-owned")
+    try:
+        inject.copy_libs(libs, dec_collision, "armeabi-v7a")
+        check("existing libdextool.so collision is rejected", False)
+    except SystemExit:
+        check("existing libdextool.so collision is rejected", True)
+
     dec_none = os.path.join(td, "dec_none")                       # app without native libs: add everything
     os.makedirs(dec_none)
     check("no app libs: both ABIs added", sorted(inject.copy_libs(libs, dec_none)) == ["arm64-v8a", "armeabi-v7a"])
-    check("flat artifact name copied as libtool.so", open(os.path.join(dec_none, "lib", "arm64-v8a", "libtool.so")).read() == "a64")
+    check("flat artifact is packaged under unique libdextool.so", open(os.path.join(dec_none, "lib", "arm64-v8a", "libdextool.so")).read() == "a64")
+    dec_armv7 = os.path.join(td, "dec_armv7")
+    os.makedirs(dec_armv7)
+    check("32-bit device ABI validation keeps ARMv7 in universal output", sorted(inject.copy_libs(libs, dec_armv7, "armeabi-v7a")) == ["arm64-v8a", "armeabi-v7a"])
 
     dec_a64 = os.path.join(td, "dec_a64")                         # app ships arm64 only: do not add armeabi-v7a
     os.makedirs(os.path.join(dec_a64, "lib", "arm64-v8a"))
@@ -281,6 +358,11 @@ with tempfile.TemporaryDirectory() as td:
     check("only the ABI the app ships is added", added == ["arm64-v8a"])
     check("skipped ABI is reported", "armeabi-v7a" in buf.getvalue())
     check("no stray ABI folder created", not os.path.exists(os.path.join(dec_a64, "lib", "armeabi-v7a")))
+    try:
+        inject.copy_libs(libs, dec_a64, "armeabi-v7a")
+        check("64-bit-only target rejected for ARMv7 device", False)
+    except SystemExit:
+        check("64-bit-only target rejected for ARMv7 device", True)
 
     dec_x86 = os.path.join(td, "dec_x86")                         # app ships x86_64 only: nothing compatible
     os.makedirs(os.path.join(dec_x86, "lib", "x86_64"))

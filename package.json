@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Frida-gum agent bundled into libtool.so",
+  "description": "Frida-gum agent bundled into the native library",
   "scripts": {
     "bundle": "esbuild agent/index.js --bundle --format=iife --target=es2020 --platform=browser --define:global=globalThis --outfile=build/agent.js",
     "lint": "eslint agent tests/js",

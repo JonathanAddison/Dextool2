@@ -120,14 +120,16 @@ jobs:
             testapp/src/com/example/tooltest/*.java
           "$BT/d8" --release --min-api 26 --lib "$PJ" --output build/apk $(find build/apk/obj -name '*.class')
           (cd build/apk && zip -j base.apk classes.dex)
-          cp out/libtool-arm64-v8a.so build/apk/lib/arm64-v8a/libtool.so
-          cp out/libtool-armeabi-v7a.so build/apk/lib/armeabi-v7a/libtool.so
+          cp out/libtool-arm64-v8a.so build/apk/lib/arm64-v8a/libdextool.so
+          cp out/libtool-armeabi-v7a.so build/apk/lib/armeabi-v7a/libdextool.so
           (cd build/apk && zip -r base.apk lib)
           "$BT/zipalign" -f 4 build/apk/base.apk build/apk/aligned.apk
           keytool -genkeypair -keystore build/debug.keystore -alias k -keyalg RSA \
             -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=tool"
           "$BT/apksigner" sign --ks build/debug.keystore --ks-pass pass:android \
             --key-pass pass:android --out out/tooltest.apk build/apk/aligned.apk
+          "$BT/zipalign" -c -v 4 out/tooltest.apk
+          "$BT/apksigner" verify --verbose --print-certs out/tooltest.apk
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

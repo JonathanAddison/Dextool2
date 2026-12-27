@@ -248,6 +248,13 @@ void stopLocked() {
 
 void startRender(ANativeWindow* win, int w, int h, float density, int gen) {
   std::lock_guard<std::mutex> lk(g_ctlMtx);
+  // Activity/Surface callbacks can arrive late. Never let an older generation
+  // replace a newer surface; release the native-window reference we just acquired.
+  if (gen < g_gen.load()) {
+    diag::log("ignored create of old surface gen=%d (current %d)", gen, g_gen.load());
+    ANativeWindow_release(win);
+    return;
+  }
   stopLocked();                                         // a new surface replaces the old one
   g_w.store(w);
   g_h.store(h);

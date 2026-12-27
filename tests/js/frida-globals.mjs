@@ -24,11 +24,11 @@ export const host = {
   sent: [],                // {msg, data}
   recv: new Map(),         // type -> callback
   attached: [],            // listeners created by Interceptor.attach
-  nativeCalls: [],         // [name, ...args] for libtool.so natives
+  nativeCalls: [],         // [name, ...args] for Dextool native-library exports
   memory: Buffer.alloc(0),
   ranges: [],
   modules: [],
-  nativeReturn: {},        // name -> value returned by the fake libtool.so natives
+  nativeReturn: {},        // name -> value returned by the fake Dextool native-library exports
   wantText: false
 };
 

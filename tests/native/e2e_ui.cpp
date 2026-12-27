@@ -573,6 +573,10 @@ static void scenarioLifecycle() {
   tool_surface_destroy(3);
   CHECK(waitFor([] { return !g_renderRunning.load(); }));
   CHECK(g_released.load() == rel0 + 3);
+  const int relBeforeStaleCreate = g_released.load();
+  startRender(new ANativeWindow{4}, 1080, 2400, 1.0f, 2); // late create from an older generation
+  CHECK(g_released.load() == relBeforeStaleCreate + 1);
+  CHECK(g_gen.load() == 3 && !g_run.load());             // it must not replace the current generation
 }
 
 int main() {

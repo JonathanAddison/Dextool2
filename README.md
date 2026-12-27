@@ -1,7 +1,6 @@
 # libtool (Dextool2)
 
-An in-app reverse-engineering toolbox for Android: a single `libtool.so` that embeds the
-Frida GumJS runtime, a native ImGui overlay and a Java bridge. Inject it into an app (no root,
+An in-app reverse-engineering toolbox for Android: a native library packaged inside target APKs as `libdextool.so` (the CMake build artifact is `libtool.so`) that embeds the Frida GumJS runtime, a native ImGui overlay and a Java bridge. Inject it into an app (no root,
 no frida-server, no gadget) and a floating toggle opens a menu on top of the running app.
 
 | Tab | What it does |
@@ -20,7 +19,7 @@ UI through JSON messages (`ui::route` <-> `bridge::post`).
 ## Layout
 
 ```
-agent/        Frida agent (ES modules, bundled with esbuild into one script embedded in libtool.so)
+agent/        Frida agent (ES modules, bundled with esbuild into one script embedded in the native library)
   index.js      entry: bootstrap, console redirect, command loop
   core.js       command dispatcher, class search / info / call / create / fields
   hooks.js      one state machine for patch / hook / track / record on method overloads
@@ -28,10 +27,10 @@ agent/        Frida agent (ES modules, bundled with esbuild into one script embe
   features.js   dex dumper, recorder, TLS/URL monitor, crash capture, Downloads publishing
   overlay.js    SurfaceView host, touch + soft keyboard bridge
   util.js       message sanitising, handle table, main-thread dispatch, value coercion
-native/       libtool.so: main (JNI_OnLoad + GumJS thread), renderer (EGL + ImGui thread),
+native/       CMake builds libtool.so: main (JNI_OnLoad + GumJS thread), renderer (EGL + ImGui thread),
               ui (all tabs), diag (logging, crash reports, Downloads export), exports.map
-testapp/      tiny sample app to try the tool on (loads libtool itself)
-tools/inject.py   patch any APK: adds System.loadLibrary("tool") to the launcher activity
+testapp/      tiny sample app to try the tool on (loads libdextool.so)
+tools/inject.py   patch a standalone APK: adds System.loadLibrary("dextool") to the launcher activity
 tests/        agent scenarios (mocked Frida/Java), native end-to-end UI test, inject.py tests
 .github/workflows/tool.yml   test gate + Android build + signed test APK
 ```
@@ -55,9 +54,21 @@ nlohmann/json 3.11.3, NDK r26d, `frida-java-bridge` 6.3.9 and esbuild 0.28.2 (se
 mkdir -p libs/arm64-v8a libs/armeabi-v7a
 cp libtool-arm64-v8a.so   libs/arm64-v8a/libtool.so
 cp libtool-armeabi-v7a.so libs/armeabi-v7a/libtool.so
-python3 tools/inject.py app.apk --libs ./libs --out patched.apk
+python3 tools/inject.py app.apk --libs ./libs --device-abi armeabi-v7a --device-api 27 --out patched.apk
 adb install patched.apk
 ```
+
+`--device-abi armeabi-v7a --device-api 27` targets a 32-bit ARM / Android 8.1 device; use the actual ABI and API level of another device. The injector
+rejects split APKs and `sharedUserId` apps, clears `testOnly=true`, explicitly enables native-library
+extraction for apktool-repacked `.so` files, validates ABI/API constraints, zip alignment and APK
+signatures, and stores the injected code as `libdextool.so` to avoid overwriting an app's own
+`libtool.so` (it also refuses to overwrite an existing `libdextool.so`).
+
+**Signing warning:** rebuilding changes the APK signature. The patched APK cannot be installed as
+an update over the publisher-signed original unless you have and use that app's original private
+signing key. Otherwise it must be installed as a fresh app after backing up app data and removing
+the original; this does not preserve the original app's data. Reuse the same `--ks` file for
+subsequent updates to your patched build.
 
 Diagnostics: `files/tool/diag.log` and `files/tool/pending/` (native crash reports) inside the app's
 data dir, mirrored to `Android/data/<pkg>/files/tool/` and - if enabled in Settings - exported to the

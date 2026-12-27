@@ -90,6 +90,14 @@
 متن به‌صورت `charCodeAt` مستقیم به `byte` تبدیل می‌شد؛ هر نویسهٔ غیر ASCII خراب (یا خارج از بازهٔ `byte`) می‌شد.
 **اصلاح:** `String.getBytes('UTF-8')`.
 
+### ۲.۱۷ رفرنس Java Surface پس از callback معتبر نمی‌ماند (`overlay.js`، `renderer.cpp`)
+در `surfaceCreated`، نتیجهٔ موقت `getSurface()` با `$h` مستقیماً به Native داده می‌شد. این handle می‌توانست پیش از مصرف در `ANativeWindow_fromSurface` آزاد شده باشد؛ با خطای ART از نوع `accessed deleted Global` مطابق لاگ دستگاه.
+**اصلاح:** `Java.retain()` فقط برای مدت فراخوانی همگام Native؛ آزادسازی قطعی با `$dispose()` بعد از برگشت؛ آزادسازی رفرنس‌های retained مربوط به Activity/Decor/View در detach و پس از attach؛ رد کردن create callback با generation قدیمی و release کردن `ANativeWindow` آن.
+
+### ۲.۱۸ بسته‌بندی APK مقصد (`inject.py`، `overlay.js`، workflow)
+نام عمومی `libtool.so` می‌توانست با کتابخانهٔ خود برنامهٔ مقصد تداخل کند. همچنین خروجی پس از repack با کلید محلی امضا می‌شود و نمی‌تواند روی نسخهٔ ناشر با certificate متفاوت به‌روزرسانی شود؛ ورودی split یا دارای `sharedUserId` نیز با یک APK تکی قابل بازبسته‌بندی امن نیست.
+**اصلاح:** نام داخل APK به `libdextool.so` تغییر کرد (نام artifact خام build همچنان `libtool*.so` است)؛ امضای v1/v2 صریح، `extractNativeLibs=true` حتی در صورت حذف attribute، پاک‌کردن `testOnly=true`، بررسی zip alignment و `apksigner verify`، تشخیص split و `sharedUserId`، و بررسی اختیاری ABI/API دستگاه اضافه شد.
+
 ## ۳. باگ‌های میانی و بهبودها
 
 | مورد | قبل | بعد |
@@ -127,7 +135,7 @@
 - یافتن launcher با XML parser (قبلاً regex)؛ launcher روی `activity-alias` به `targetActivity` واقعی نگاشت می‌شود؛ متغیر مرده حذف؛ پیش‌بررسی ابزارها؛ پاک‌سازی دایرکتوری موقت.
 - ویرایش smali فقط داخل متد `onCreate` (قبلاً regex می‌توانست تا `.locals` متد بعدی ادامه دهد)، پشتیبانی `.registers`، درج بعد از `.param/.annotation`.
 - اگر کلاس `onCreate` نداشت، متد ساخته‌شده **superclass واقعی** را صدا می‌زند (برای `AppCompatActivity` صدا زدن `Activity.onCreate` برنامه را خراب می‌کرد).
-- `extractNativeLibs="false"` به `true` تغییر می‌کند و `zipalign -p` استفاده می‌شود؛ فقط ABIهایی که برنامه خودش دارد اضافه می‌شوند؛ نام فایل‌های CI (`libtool-<abi>.so`) هم پذیرفته می‌شود.
+- `extractNativeLibs="true"` به‌صورت صریح تنظیم می‌شود؛ چه مقدار قبلی `false` باشد و چه attribute حذف شده باشد. این کار با فشرده‌سازی فایل‌های `.so` در بازسازی apktool سازگار است. `testOnly=true` نیز غیرفعال می‌شود تا APK از طریق Package Installer عادی قابل نصب باشد. از `zipalign -p` استفاده می‌شود؛ ABIها مطابق کتابخانه‌های خود برنامه فیلتر می‌شوند و وجود `libdextool.so` قبلی باعث توقف امن می‌شود تا کتابخانهٔ متعلق به برنامه بازنویسی نشود.
 
 ### testapp
 رفتار و API عمومی همان است؛ `NetTask` نتیجه را به UI برمی‌گرداند، کد HTTP خطا را لاگ می‌کند و `disconnect()` می‌زند؛ دلیل درخواست `WRITE_EXTERNAL_STORAGE` (فقط API<29، برای مسیر Downloads خود libtool) مستند شد.
@@ -138,7 +146,7 @@
 |---|---|---|
 | agent (`npm test`) | ۳۰ سناریو + ۷ بررسی boot با mock دقیق Frida/Java (ترتیب overload معکوس، `_name`، قواعد سازگاری نوع، loader دوم، `Interceptor` بدون `detach`، ...) | همه موفق |
 | native (`tests/native/run.sh`) | `renderer.cpp` + `ui.cpp` روی host با EGL/GL ساختگی؛ ریسمان رندر واقعی؛ لمس با `tool_touch`؛ پیدا کردن ویجت‌ها با hookهای test-engine؛ ۲۱۸ بررسی | همه موفق زیر ASan+UBSan و جداگانه TSan |
-| `inject.py` | ۳۴ بررسی منطق (بدون apktool) | همه موفق |
+| `inject.py` | ۴۷ بررسی منطق (بدون apktool) | همه موفق |
 | `main.cpp` | کامپایل (syntax) با هدر واقعی `frida-gumjs.h` (۱۶.۷.۱۹) | بدون هشدار |
 | `diag.cpp` | کامپایل با stub (اجرا نشده) | بدون هشدار |
 | testapp | `javac` با stubهای android | بدون خطا |
@@ -149,7 +157,7 @@
 - **ساخت با NDK** (CMake، لینک `libfrida-gumjs.a`، version script) در sandbox ممکن نبود. اولین اجرای `tool.yml` باید این را نشان دهد.
 - **هر چیزی که دستگاه واقعی می‌خواهد:** رفتار ART و hidden API (`getDeclaredField('mActivities')`)، کیبورد واقعی، surface/Activity واقعی، publish به Downloads/MediaStore، hook روی `libssl`، `sigaltstack` در یک crash واقعی.
 - `diag.cpp` فقط کامپایل شده؛ منطق JNI و crash handler اجرا نشده است.
-- `inject.py` با apktool/zipalign/apksigner واقعی اجرا نشد.
+- `inject.py` با apktool/zipalign/apksigner واقعی اجرا نشد؛ این محیط ابزارهای apktool/zipalign/apksigner ندارد، پس نصب واقعی روی PackageManager تأیید نشده است. خطای نصب وابسته به APK مقصد، نسخهٔ Android، ABI و گواهی امضا هنوز باید با خود فایل و پیام دقیق Package Installer تأیید شود.
 - workflow روی GitHub اجرا نشد.
 
 ## ۷. محدودیت‌هایی که عمداً دست نخورد

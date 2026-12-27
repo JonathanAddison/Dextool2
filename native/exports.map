@@ -1,4 +1,4 @@
-# Symbols the Java agent resolves via Module.getExportByName('libtool.so', ...) at runtime
+# Symbols the Java agent resolves via Module.getExportByName('libdextool.so', ...) at runtime
 # (see agent/overlay.js's natives()) plus JNI_OnLoad, which the system loader looks up by
 # name. Everything else stays hidden: -fvisibility=hidden in CMakeLists.txt already hides
 # per-symbol, but a version script is what actually controls what ends up in the .dynsym table,

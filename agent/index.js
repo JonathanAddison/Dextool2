@@ -1,4 +1,4 @@
-// Agent entry point. Bundled with esbuild into a single script that libtool.so embeds
+// Agent entry point. Bundled with esbuild into a single script that the native library embeds
 // and runs inside the app through the embedded Frida GumJS runtime.
 import './polyfill.js';
 import Java from 'frida-java-bridge';

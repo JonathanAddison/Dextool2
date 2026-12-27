@@ -7,7 +7,7 @@
        devices this app still targets, where libtool's own /sdcard/Download fallback needs it. -->
   <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
   <application android:label="ToolTest" android:theme="@android:style/Theme.Material.Light"
-      android:allowBackup="false">
+      android:allowBackup="false" android:extractNativeLibs="true">
     <activity android:name=".MainActivity" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>

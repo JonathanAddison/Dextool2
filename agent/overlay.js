@@ -5,6 +5,12 @@ import { diag as rawDiag, onMain } from './util.js';
 
 function diag(m) { rawDiag('overlay: ' + m); }
 
+// Release retained JNI global references deterministically. Frida also cleans them
+// up during GC, but UI lifecycle callbacks can otherwise accumulate references.
+function disposeJava(o) {
+  try { if (o !== null && o !== undefined) o.$dispose(); } catch (e) { /* already disposed */ }
+}
+
 let NF = null;
 let overlayView = null, proxy = null, currentDecor = null;
 let lastText = '', imeShown = false, muteWatch = false;
@@ -12,7 +18,7 @@ let gen = 0, started = false, pollTimer = null;
 
 function natives() {
   if (NF !== null) return NF;
-  const g = n => Module.getExportByName('libtool.so', n);
+  const g = n => Module.getExportByName('libdextool.so', n);
   NF = {
     surfaceJava: new NativeFunction(g('tool_surface_from_java'), 'void', ['pointer', 'int', 'int', 'float', 'int']),
     resize: new NativeFunction(g('tool_surface_resize'), 'void', ['int', 'int', 'int']),
@@ -87,17 +93,24 @@ function startPoll() {
 
 // --------------------------------------------------------------------- attach
 function detach() {
+  const oldDecor = currentDecor, oldOverlay = overlayView, oldProxy = proxy;
   try {
     Java.performNow(() => {
-      if (currentDecor !== null) {
-        const vg = Java.cast(currentDecor, Java.use('android.view.ViewGroup'));
-        if (overlayView !== null) vg.removeView(overlayView);
-        if (proxy !== null) vg.removeView(proxy);
+      if (oldDecor !== null) {
+        const vg = Java.cast(oldDecor, Java.use('android.view.ViewGroup'));
+        if (oldOverlay !== null) vg.removeView(oldOverlay);
+        if (oldProxy !== null) vg.removeView(oldProxy);
       }
     });
   } catch (e) { /* the decor may already be gone */ }
-  overlayView = null; proxy = null; currentDecor = null;
-  imeShown = false; lastText = '';
+  finally {
+    // Remove views first, then release the global refs that kept them alive.
+    overlayView = null; proxy = null; currentDecor = null;
+    disposeJava(oldOverlay);
+    disposeJava(oldProxy);
+    disposeJava(oldDecor);
+    imeShown = false; lastText = '';
+  }
 }
 
 function attach(activity) {
@@ -125,8 +138,16 @@ function attach(activity) {
           surfaceCreated(h) {
             try {
               const r = h.getSurfaceFrame();
-              diag('surface ' + r.width() + 'x' + r.height() + ' gen ' + myGen);
-              N.surfaceJava(h.getSurface().$h, r.width(), r.height(), density, myGen);
+              // getSurface() returns a short-lived wrapper. Promote it to an owned
+              // JNI global reference before passing its handle to the native call;
+              // ANativeWindow_fromSurface dereferences this jobject synchronously.
+              const surface = Java.retain(h.getSurface());
+              try {
+                diag('surface ' + r.width() + 'x' + r.height() + ' gen ' + myGen);
+                N.surfaceJava(surface.$h, r.width(), r.height(), density, myGen);
+              } finally {
+                disposeJava(surface);
+              }
             } catch (e) { diag('surfaceCreated err ' + e); }
           },
           surfaceChanged(h, f, w, hh) { try { N.resize(w, hh, myGen); } catch (e) { diag('resize err ' + e); } },
@@ -260,7 +281,10 @@ export function start(app) {
       methods: {
         onActivityCreated(a, b) { /* unused */ },
         onActivityStarted(a) { /* unused */ },
-        onActivityResumed(a) { const r = Java.retain(a); onMain(() => attach(r)); },
+        onActivityResumed(a) {
+          const r = Java.retain(a);
+          onMain(() => { try { attach(r); } finally { disposeJava(r); } });
+        },
         onActivityPaused(a) { /* unused */ },
         onActivityStopped(a) { /* unused */ },
         onActivitySaveInstanceState(a, b) { /* unused */ },
@@ -276,7 +300,10 @@ export function start(app) {
       if (n++ >= 20 || (currentDecor !== null && overlayView !== null)) return;
       Java.performNow(() => {
         const x = currentActivityReflect() || (n > 2 ? currentActivityHeap() : null);
-        if (x !== null) { diag('activity found (try ' + n + ')'); onMain(() => attach(x)); } else setTimeout(retry, 500);
+        if (x !== null) {
+          diag('activity found (try ' + n + ')');
+          onMain(() => { try { attach(x); } finally { disposeJava(x); } });
+        } else setTimeout(retry, 500);
       });
     };
     retry();
