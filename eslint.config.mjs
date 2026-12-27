@@ -3,6 +3,7 @@ import globals from 'globals';
 // Frida GumJS runtime globals (see @types/frida-gum)
 const frida = {
   send: 'readonly', recv: 'readonly', rpc: 'readonly', Module: 'readonly', Process: 'readonly',
+  Backtracer: 'readonly', DebugSymbol: 'readonly',
   Memory: 'readonly', Interceptor: 'readonly', NativeFunction: 'readonly', NativePointer: 'readonly',
   ptr: 'readonly', Script: 'readonly', Thread: 'readonly', Int64: 'readonly', UInt64: 'readonly',
   setTimeout: 'readonly', setInterval: 'readonly', clearTimeout: 'readonly', clearInterval: 'readonly',
