@@ -406,8 +406,11 @@ function drainHttp2Queue(st) {
     const item = st.http2Queue.shift();
     try { st.http2Decoder.feed(item); }
     catch (e) { diag('HTTP/2 decoder callback failed: ' + str(e)); }
-    try { st.webSocketDecoder.feed(item); }
-    catch (e) { diag('WebSocket decoder callback failed: ' + str(e)); }
+    // HTTP/1.1 WebSocket Upgrade is connection-scoped. HTTP/2 WebSocket DATA
+    // is routed by Http2Decoder per stream and is never fed as raw TLS bytes.
+    try {
+      if (!st.http2Decoder.isHttp2(item)) st.webSocketDecoder.feed(item);
+    } catch (e) { diag('WebSocket decoder callback failed: ' + str(e)); }
     count++;
   }
   if (st.http2Queue.length) setImmediate(() => drainHttp2Queue(st));
@@ -920,11 +923,14 @@ export function startTlsMonitor(onEvent) {
     http2Queue: [],
     http2Scheduled: false
   };
-  st.http2Decoder = new Http2Decoder(event => {
-    if (st.active) st.onEvent(event);
-  });
   st.webSocketDecoder = new WebSocketDecoder(event => {
     if (st.active) st.onEvent(event);
+  });
+  st.http2Decoder = new Http2Decoder(event => {
+    if (st.active) st.onEvent(event);
+  }, {
+    onWebSocketData: meta => st.webSocketDecoder && st.webSocketDecoder.feedTunnel(meta),
+    onWebSocketClose: meta => st.webSocketDecoder && st.webSocketDecoder.closeTunnel(meta)
   });
   state = st;
   // Install existing-module hooks before enabling asynchronous discovery.

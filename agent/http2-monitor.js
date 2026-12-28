@@ -404,7 +404,7 @@ function makeDirection() {
 
 function makeConnection(meta, now) {
   return {
-    key: '', fd: meta.fd, host: meta.host, created: now, lastUsed: now,
+    key: '', fd: meta.fd, host: meta.host, protocol: 'unknown', created: now, lastUsed: now,
     dirs: { write: makeDirection(), read: makeDirection() },
     streams: new Map(), settings: { write: {}, read: {} }
   };
@@ -440,6 +440,8 @@ export class Http2Decoder {
     this.onEvent = onEvent;
     this.connections = new Map();
     this.maxConnections = options.maxConnections || MAX_CONNECTIONS;
+    this.onWebSocketData = typeof options.onWebSocketData === 'function' ? options.onWebSocketData : null;
+    this.onWebSocketClose = typeof options.onWebSocketClose === 'function' ? options.onWebSocketClose : null;
     this.eventCount = 0;
     this.eventSecond = 0;
   }
@@ -453,7 +455,7 @@ export class Http2Decoder {
   connection(meta) {
     const now = Date.now();
     for (const [key, c] of this.connections) {
-      if (now - c.lastUsed > CONNECTION_TTL_MS) this.connections.delete(key);
+      if (now - c.lastUsed > CONNECTION_TTL_MS) { this.closeTunnels(c); this.connections.delete(key); }
     }
     const key = String(meta.sslKey || '') + '|' + String(meta.fd === undefined ? -1 : meta.fd);
     let c = this.connections.get(key);
@@ -461,7 +463,7 @@ export class Http2Decoder {
       if (this.connections.size >= this.maxConnections) {
         let oldestKey = null, oldest = Infinity;
         for (const [k, v] of this.connections) if (v.lastUsed < oldest) { oldest = v.lastUsed; oldestKey = k; }
-        if (oldestKey !== null) this.connections.delete(oldestKey);
+        if (oldestKey !== null) { this.closeTunnels(this.connections.get(oldestKey)); this.connections.delete(oldestKey); }
       }
       c = makeConnection(meta, now); c.key = key; this.connections.set(key, c);
     }
@@ -478,6 +480,7 @@ export class Http2Decoder {
     if (meta.totalLength > meta.bytes.length) {
       this.emit(c, 'HTTP/2 capture gap fd=' + c.fd + ' direction=' + meta.direction,
         'TLS payload was truncated (' + meta.bytes.length + '/' + meta.totalLength + '). HTTP/2 framing and HPACK state for this connection were reset to avoid decoding across missing bytes.');
+      this.closeTunnels(c);
       c.dirs = { write: makeDirection(), read: makeDirection() };
       c.streams.clear();
       return;
@@ -487,6 +490,7 @@ export class Http2Decoder {
     if (d.buffer.length > MAX_BUFFER_BYTES) {
       this.emit(c, 'HTTP/2 buffer limit exceeded fd=' + c.fd + ' direction=' + meta.direction,
         'Pending frame bytes exceeded the configured incremental-buffer cap; parser state was reset.');
+      this.closeTunnels(c);
       c.dirs[meta.direction] = makeDirection(); c.streams.clear(); return;
     }
     this.parse(c, meta.direction);
@@ -508,6 +512,7 @@ export class Http2Decoder {
           d.buffer = d.buffer.slice(PREFACE.length);
           this.emit(c, 'HTTP/2 connection preface fd=' + c.fd, 'Client connection preface observed.');
           d.synced = true;
+          c.protocol = 'HTTP/2'; c.protocolEvidence = 'client-preface';
         }
         d.prefaceChecked = true;
       }
@@ -563,13 +568,34 @@ export class Http2Decoder {
       }
     }
   }
+  isHttp2(meta) {
+    if (!meta) return false;
+    const key = String(meta.sslKey || '') + '|' + String(meta.fd === undefined ? -1 : meta.fd);
+    const c = this.connections.get(key);
+    return !!c && c.protocol === 'HTTP/2' && !!c.protocolEvidence;
+  }
+  closeTunnels(c) {
+    if (!c || !this.onWebSocketClose) return;
+    for (const stream of c.streams.values()) {
+      if (stream.h2WebSocketOpen) {
+        try { this.onWebSocketClose({ sslKey: c.key.split('|')[0], fd: c.fd, stream: stream.id }); } catch (e) { /* ignore */ }
+      }
+    }
+  }
   stream(c, id) {
     let s = c.streams.get(id);
     if (!s) {
       if (c.streams.size >= MAX_STREAMS) {
-        const first = c.streams.keys().next(); if (!first.done) c.streams.delete(first.value);
+        const first = c.streams.keys().next();
+        if (!first.done) {
+          const evicted = c.streams.get(first.value);
+          if (evicted && evicted.h2WebSocketOpen && this.onWebSocketClose) {
+            try { this.onWebSocketClose({ sslKey: c.key.split('|')[0], fd: c.fd, stream: evicted.id }); } catch (e) { /* ignore */ }
+          }
+          c.streams.delete(first.value);
+        }
       }
-      s = { id, write: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false, stack: [] },
+      s = { id, h2WebSocketCandidate: false, h2WebSocketOpen: false, write: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false, stack: [] },
         read: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false, stack: [] }, created: Date.now() };
       c.streams.set(id, s);
     }
@@ -586,15 +612,23 @@ export class Http2Decoder {
     }
     if (type === 3) {
       if (p.length !== 4) throw new Error('RST_STREAM length must be 4');
-      const code = readU32(p, 0); c.streams.delete(stream);
+      const code = readU32(p, 0);
+      const resetStream = c.streams.get(stream);
+      if (resetStream && resetStream.h2WebSocketOpen && this.onWebSocketClose) {
+        try { this.onWebSocketClose({ sslKey: c.key.split('|')[0], fd: c.fd, stream }); } catch (e) { /* ignore */ }
+      }
+      c.streams.delete(stream);
       this.emit(c, 'HTTP/2 RST_STREAM stream=' + stream + ' error=' + hex(code), 'Stream reset by peer.'); return;
     }
     if (type === 4) {
       if (stream !== 0 || (flags & 1 ? p.length !== 0 : p.length % 6 !== 0)) throw new Error('invalid SETTINGS frame');
+      c.protocol = 'HTTP/2'; c.protocolEvidence = 'SETTINGS';
       if (flags & 1) { this.emit(c, 'HTTP/2 SETTINGS ACK', 'Peer acknowledged settings.'); return; }
       const applied = [];
       for (let i = 0; i < p.length; i += 6) {
         const id = (p[i] << 8) | p[i + 1], value = readU32(p, i + 2);
+        if (id === 8 && value !== 0 && value !== 1) throw new Error('SETTINGS_ENABLE_CONNECT_PROTOCOL must be 0 or 1');
+        if (id === 8 && value === 0 && c.settings[direction][8] === 1) throw new Error('SETTINGS_ENABLE_CONNECT_PROTOCOL cannot be disabled after being enabled');
         applied.push(id + '=' + value);
         c.settings[direction][id] = value;
         if (id === 1) c.dirs[opposite(direction)].hpack.setAllowedSize(value);
@@ -614,6 +648,7 @@ export class Http2Decoder {
       if (stream !== 0 || p.length < 8) throw new Error('invalid GOAWAY frame');
       const last = readU32(p, 0) & 0x7fffffff, code = readU32(p, 4);
       this.emit(c, 'HTTP/2 GOAWAY last_stream=' + last + ' error=' + hex(code), 'Connection shutdown signalled by peer.');
+      this.closeTunnels(c);
       c.streams.clear(); return;
     }
     if (type === 8) {
@@ -671,6 +706,9 @@ export class Http2Decoder {
     if (!(flags & 4)) { d.continuation = pending; return; }
     d.continuation = null;
     const headers = d.hpack.decode(pending.block);
+    if (headers.some(pair => pair[0].charAt(0) === ':')) {
+      c.protocol = 'HTTP/2'; c.protocolEvidence = 'HTTP/2 pseudo-header';
+    }
     const map = {};
     for (const [k, v] of headers) {
       if (map[k] === undefined) map[k] = v;
@@ -685,6 +723,33 @@ export class Http2Decoder {
     const isTrailers = Object.keys(part.headers).length > 0 && !Object.keys(map).some(k => k.charAt(0) === ':');
     if (isTrailers) Object.assign(part.headers, map); else part.headers = map;
     part.hpackPartial = part.hpackPartial || d.hpack.lastIncomplete;
+
+    // RFC 8441: only Extended CONNECT streams may carry WebSocket frames.
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8) must have been advertised by the
+    // server, and the peer must accept the CONNECT with a 2xx response.
+    if (direction === 'write' && !isTrailers && map[':method'] === 'CONNECT' &&
+        String(map[':protocol'] || '').toLowerCase() === 'websocket') {
+      s.h2WebSocketCandidate = c.settings.read[8] === 1 &&
+        (map[':scheme'] === 'https' || map[':scheme'] === 'http') &&
+        !!map[':path'] && !!map[':authority'] && map['sec-websocket-version'] === '13';
+      if (s.h2WebSocketCandidate) {
+        this.emit(c, 'HTTP/2 WebSocket CONNECT pending stream=' + id,
+          'RFC 8441 Extended CONNECT observed; server SETTINGS_ENABLE_CONNECT_PROTOCOL=1. Waiting for a successful 2xx response.');
+      }
+    } else if (direction === 'read' && !isTrailers && s.h2WebSocketCandidate) {
+      const status = Number(map[':status'] || 0);
+      if (status >= 200 && status < 300) {
+        if (map['sec-websocket-extensions']) {
+          s.h2WebSocketUnsupportedExtensions = true;
+          this.emit(c, 'HTTP/2 WebSocket extensions unsupported stream=' + id,
+            'The server selected Sec-WebSocket-Extensions (' + map['sec-websocket-extensions'] + '). DATA on this stream is not decoded because negotiated extension semantics are not implemented.');
+        } else {
+          s.h2WebSocketOpen = true;
+          this.emit(c, 'HTTP/2 WebSocket tunnel OPEN stream=' + id,
+            'RFC 8441 Extended CONNECT accepted with :status=' + status + '. Subsequent DATA frames on this stream are decoded as WebSocket; other streams remain HTTP/2.');
+        }
+      }
+    }
     const kind = direction === 'write' ? 'REQUEST' : 'RESPONSE';
     const label = pending.push ? 'PUSH_PROMISE' : (isTrailers ? 'TRAILERS' : 'HEADERS');
     const detail = direction === 'write'
@@ -701,8 +766,21 @@ export class Http2Decoder {
     const payload = this.stripPadding(p, flags, 0);
     const s = this.stream(c, stream), part = s[direction];
     if (d.stack.length) part.stack = d.stack.slice(0, 16);
-    appendBody(part, payload);
-    if (flags & 1) this.finish(c, direction, s);
+    if (s.h2WebSocketOpen) {
+      if (payload.length && this.onWebSocketData) {
+        try { this.onWebSocketData({ sslKey: c.key.split('|')[0], fd: c.fd, host: c.host ||
+          s.write.headers[':authority'] || '', direction, bytes: payload, totalLength: payload.length,
+          stack: part.stack, tunnel: 'h2', stream }); } catch (e) { /* instrumentation must not affect target */ }
+      }
+    } else {
+      appendBody(part, payload);
+    }
+    if (flags & 1) {
+      this.finish(c, direction, s);
+      if (s.h2WebSocketOpen && s.write.ended && s.read.ended && this.onWebSocketClose) {
+        try { this.onWebSocketClose({ sslKey: c.key.split('|')[0], fd: c.fd, stream }); } catch (e) { /* ignore */ }
+      }
+    }
   }
   finish(c, direction, s) {
     const part = s[direction];

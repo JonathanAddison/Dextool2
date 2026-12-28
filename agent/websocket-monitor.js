@@ -11,13 +11,8 @@ function concat(a, b) {
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0); out.set(b, a.length); return out;
 }
-function startsAscii(bytes, text) {
-  if (bytes.length < text.length) return false;
-  for (let i = 0; i < text.length; i++) if (bytes[i] !== text.charCodeAt(i)) return false;
-  return true;
-}
 function isHandshakePrefix(bytes) {
-  const candidates = ['GET ', 'HTTP/1.', 'CONNECT '];
+  const candidates = ['GET ', 'HTTP/1.'];
   for (const candidate of candidates) {
     const n = Math.min(bytes.length, candidate.length);
     let match = n > 0;
@@ -35,6 +30,60 @@ function findHeaderEnd(bytes) {
 function ascii(bytes) {
   let out = ''; for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]); return out;
 }
+function decodeBase64_16(value) {
+  if (!/^[A-Za-z0-9+/]{22}==$/.test(value)) return null;
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const out = []; let acc = 0, bits = 0;
+  for (let i = 0; i < 22; i++) {
+    const n = alphabet.indexOf(value[i]); if (n < 0) return null;
+    acc = (acc << 6) | n; bits += 6;
+    if (bits >= 8) { bits -= 8; out.push((acc >>> bits) & 255); }
+  }
+  if (out.length !== 16 || (acc & 15) !== 0) return null;
+  return new Uint8Array(out);
+}
+function sha1(input) {
+  const paddedLength = Math.ceil((input.length + 9) / 64) * 64;
+  const bytes = new Uint8Array(paddedLength); bytes.set(input); bytes[input.length] = 0x80;
+  let bitLength = BigInt(input.length) * 8n;
+  for (let i = 0; i < 8; i++) { bytes[paddedLength - 1 - i] = Number(bitLength & 255n); bitLength >>= 8n; }
+  let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+  const w = new Uint32Array(80);
+  const rol = (v, n) => ((v << n) | (v >>> (32 - n))) >>> 0;
+  for (let off = 0; off < bytes.length; off += 64) {
+    for (let i = 0; i < 16; i++) { const p = off + i * 4; w[i] = ((bytes[p] << 24) | (bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3]) >>> 0; }
+    for (let i = 16; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const temp = (rol(a, 5) + (f >>> 0) + e + k + w[i]) >>> 0;
+      e = d; d = c; c = rol(b, 30); b = a; a = temp;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  }
+  const out = new Uint8Array(20), words = [h0, h1, h2, h3, h4];
+  for (let i = 0; i < words.length; i++) { out[i * 4] = words[i] >>> 24; out[i * 4 + 1] = words[i] >>> 16; out[i * 4 + 2] = words[i] >>> 8; out[i * 4 + 3] = words[i]; }
+  return out;
+}
+function base64(bytes) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i], hasB = i + 1 < bytes.length, hasC = i + 2 < bytes.length;
+    const b = hasB ? bytes[i + 1] : 0, c = hasC ? bytes[i + 2] : 0;
+    out += alphabet[a >>> 2] + alphabet[((a & 3) << 4) | (b >>> 4)] +
+      (hasB ? alphabet[((b & 15) << 2) | (c >>> 6)] : '=') + (hasC ? alphabet[c & 63] : '=');
+  }
+  return out;
+}
+function expectedAccept(key) {
+  const input = new TextEncoder().encode(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11');
+  return base64(sha1(input));
+}
 function utf8(bytes) {
   let encoded = '';
   for (let i = 0; i < bytes.length; i++) encoded += '%' + bytes[i].toString(16).padStart(2, '0');
@@ -47,7 +96,7 @@ function hex(bytes, max = 256) {
   return out.join(' ') + (bytes.length > n ? ' …' : '');
 }
 function emptyDirection() {
-  return { buffer: new Uint8Array(0), stack: [], fragmentedOpcode: -1, fragments: new Uint8Array(0), fragmentStack: [], upgraded: false };
+  return { buffer: new Uint8Array(0), stack: [], fragmentedOpcode: -1, fragments: new Uint8Array(0), fragmentStack: [] };
 }
 function engineHint(text) {
   if (text === '2') return 'Possible Engine.IO v4 ping (confirm with handshake and client pong "3").';
@@ -77,7 +126,8 @@ export class WebSocketDecoder {
   connection(meta) {
     const now = Date.now();
     for (const [k, c] of this.connections) if (now - c.lastUsed > TTL_MS) this.connections.delete(k);
-    const key = String(meta.sslKey || '') + '|' + String(meta.fd === undefined ? -1 : meta.fd);
+    const tunnelKey = meta.tunnel === 'h2' ? '|h2stream:' + String(meta.stream) : '';
+    const key = String(meta.sslKey || '') + '|' + String(meta.fd === undefined ? -1 : meta.fd) + tunnelKey;
     let c = this.connections.get(key);
     if (!c) {
       if (this.connections.size >= this.maxConnections) {
@@ -86,6 +136,10 @@ export class WebSocketDecoder {
         if (oldest !== null) this.connections.delete(oldest);
       }
       c = { key, fd: meta.fd, host: meta.host || '', lastUsed: now,
+        // RFC 6455 framing is enabled only after both sides of an HTTP/1.1
+        // Upgrade have been observed on this TLS connection.
+        requestUpgrade: false, responseUpgrade: false, upgraded: meta.tunnel === 'h2',
+        tunnel: meta.tunnel || '', stream: meta.stream,
         dirs: { write: emptyDirection(), read: emptyDirection() } };
       this.connections.set(key, c);
     }
@@ -107,29 +161,100 @@ export class WebSocketDecoder {
     if (d.buffer.length > MAX_BUFFER_BYTES) { c.dirs[meta.direction] = emptyDirection(); return; }
     this.parse(c, meta.direction);
   }
+  // RFC 8441 DATA is already scoped to a negotiated HTTP/2 stream by Http2Decoder.
+  // It must not share the HTTP/1.1 connection-wide Upgrade state.
+  feedTunnel(meta) {
+    if (!meta || meta.tunnel !== 'h2' || !Number.isInteger(meta.stream) || meta.stream <= 0) return;
+    this.feed(meta);
+  }
+  closeTunnel(meta) {
+    if (!meta || !Number.isInteger(meta.stream)) return;
+    const suffix = '|h2stream:' + String(meta.stream);
+    const prefix = String(meta.sslKey || '') + '|' + String(meta.fd === undefined ? -1 : meta.fd);
+    this.connections.delete(prefix + suffix);
+  }
   parse(c, direction) {
     const d = c.dirs[direction];
-    while (d.buffer.length >= 2) {
-      if (!d.upgraded && isHandshakePrefix(d.buffer)) {
+    while (true) {
+      if (!c.upgraded) {
+        if (!isHandshakePrefix(d.buffer)) {
+          // TLS plaintext is not presumed to be WebSocket. In particular,
+          // HTTP/2 binary frame headers must never be fed to the RFC 6455 parser.
+          d.buffer = new Uint8Array(0);
+          return;
+        }
         const end = findHeaderEnd(d.buffer);
         if (end < 0) {
           if (d.buffer.length <= 16 * 1024) return;
-          d.buffer = new Uint8Array(0); return;
+          d.buffer = new Uint8Array(0);
+          return;
         }
         const header = ascii(d.buffer.slice(0, end));
-        if (!/\bupgrade\s*:\s*websocket\b/i.test(header)) { d.buffer = new Uint8Array(0); return; }
-        d.upgraded = true;
-        this.publishHandshake(c, direction, header, d.stack);
+        const lines = header.split('\r\n');
+        const first = lines.shift() || '';
+        const fields = Object.create(null);
+        for (const line of lines) {
+          const colon = line.indexOf(':');
+          if (colon <= 0) continue;
+          const name = line.slice(0, colon).trim().toLowerCase();
+          const value = line.slice(colon + 1).trim();
+          fields[name] = fields[name] ? fields[name] + ', ' + value : value;
+        }
+        const hasUpgrade = /(?:^|,)\s*websocket\s*(?:,|$)/i.test(fields.upgrade || '');
+        const hasConnectionUpgrade = /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(fields.connection || '');
+        let valid = false;
+        if (direction === 'write') {
+          const keyBytes = decodeBase64_16(fields['sec-websocket-key'] || '');
+          valid = /^GET\s+\S+\s+HTTP\/1\.1$/i.test(first) &&
+            hasUpgrade && hasConnectionUpgrade &&
+            fields['sec-websocket-version'] === '13' && keyBytes !== null;
+          if (valid) { c.requestUpgrade = true; c.expectedAccept = expectedAccept(fields['sec-websocket-key']); }
+        } else {
+          valid = c.requestUpgrade &&
+            /^HTTP\/1\.1\s+101(?:\s|$)/i.test(first) &&
+            hasUpgrade && hasConnectionUpgrade &&
+            fields['sec-websocket-accept'] === c.expectedAccept;
+          if (valid) {
+            c.responseUpgrade = true;
+            // RSV bits are only meaningful when an extension is negotiated.
+            // Extensions are not decoded yet, so never parse compressed frames as plain WS.
+            c.unsupportedExtensions = !!fields['sec-websocket-extensions'];
+          }
+        }
+        if (valid) this.publishHandshake(c, direction, header, d.stack);
         d.buffer = d.buffer.slice(end + 4);
+        if (c.requestUpgrade && c.responseUpgrade) {
+          c.upgraded = !c.unsupportedExtensions;
+          if (c.unsupportedExtensions) {
+            this.emit({ text: '[WebSocket] negotiated extensions are not decoded',
+              preview: 'The server selected Sec-WebSocket-Extensions. Frame payloads are not decoded because extension semantics (for example permessage-deflate) are not implemented.',
+              protocol: 'WebSocket', fd: c.fd });
+            d.buffer = new Uint8Array(0);
+            c.dirs.write.buffer = new Uint8Array(0); c.dirs.read.buffer = new Uint8Array(0);
+            return;
+          }
+          // The opposite direction may already have buffered frame bytes while
+          // waiting for the handshake response; parse them only now.
+          if (c.dirs.write.buffer.length >= 2) this.parse(c, 'write');
+          if (c.dirs.read.buffer.length >= 2) this.parse(c, 'read');
+        } else {
+          // Keep bytes following a valid request/response until the opposite
+          // handshake arrives; the first frame may share the same TLS read.
+          if (!c.upgraded) {
+            if (valid) return;
+            d.buffer = new Uint8Array(0); return;
+          }
+        }
+        if (!c.upgraded) return;
         if (d.buffer.length < 2) return;
         continue;
       }
+      if (d.buffer.length < 2) return;
       const b0 = d.buffer[0], b1 = d.buffer[1];
       const fin = (b0 & 0x80) !== 0, rsv = (b0 >>> 4) & 7, opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f, pos = 2;
       if (rsv !== 0 || ![0, 1, 2, 8, 9, 10].includes(opcode)) {
-        // Do not guess across a stream that is not carrying ordinary RFC 6455 frames.
         d.buffer = new Uint8Array(0); d.fragmentedOpcode = -1; d.fragments = new Uint8Array(0); return;
       }
       if ((direction === 'write' && !masked) || (direction === 'read' && masked)) {
@@ -138,12 +263,13 @@ export class WebSocketDecoder {
       if (len === 126) {
         if (d.buffer.length < pos + 2) return;
         len = (d.buffer[pos] << 8) | d.buffer[pos + 1]; pos += 2;
+        if (len < 126) { d.buffer = new Uint8Array(0); return; }
       } else if (len === 127) {
         if (d.buffer.length < pos + 8) return;
         if (d.buffer[pos] & 0x80) { d.buffer = new Uint8Array(0); return; }
         let big = 0n;
         for (let i = 0; i < 8; i++) big = (big << 8n) | BigInt(d.buffer[pos + i]);
-        if (big > BigInt(MAX_FRAME_BYTES)) { d.buffer = new Uint8Array(0); return; }
+        if (big < 65536n || big > BigInt(MAX_FRAME_BYTES)) { d.buffer = new Uint8Array(0); return; }
         len = Number(big); pos += 8;
       }
       const control = opcode >= 8;
@@ -175,6 +301,7 @@ export class WebSocketDecoder {
   frame(c, d, direction, frame) {
     const { fin, opcode, masked, payload } = frame;
     if (opcode === 8 || opcode === 9 || opcode === 10) {
+      if (opcode === 8 && payload.length === 1) return;
       const label = opcode === 8 ? 'CLOSE' : (opcode === 9 ? 'PING' : 'PONG');
       this.publish(c, direction, label, payload, d.stack, { fin, masked, opcode });
       return;
@@ -191,6 +318,10 @@ export class WebSocketDecoder {
         d.fragmentedOpcode = -1; d.fragments = new Uint8Array(0); d.fragmentStack = [];
       }
       return;
+    }
+    if (d.fragmentedOpcode >= 0) {
+      d.fragmentedOpcode = -1; d.fragments = new Uint8Array(0); d.fragmentStack = [];
+      return; // a new data message cannot interrupt an unfinished fragmented message
     }
     if (!fin) {
       d.fragmentedOpcode = opcode; d.fragments = payload.slice(); d.fragmentStack = d.stack.slice(0, 16); return;

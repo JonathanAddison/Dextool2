@@ -160,12 +160,32 @@ started late or a capture limit was reached.
 
 ## Capture interpretation: WebSocket and other protocols
 
-`agent/websocket-monitor.js` incrementally decodes ordinary RFC 6455 frames in both directions. It
-handles client masking/unmasking, text and binary payloads, fragmentation, and control frames (close,
-ping and pong). It does not currently implement permessage-deflate decompression or full Engine.IO /
+`agent/websocket-monitor.js` decodes ordinary RFC 6455 frames only after a correlated HTTP/1.1
+opening handshake. The client request must be HTTP/1.1 `GET` with `Connection: Upgrade`,
+`Upgrade: websocket`, version 13 and a canonical 16-byte `Sec-WebSocket-Key`. The server must return
+HTTP/1.1 `101` and the exact SHA-1/Base64 `Sec-WebSocket-Accept` derived from that key and the RFC
+6455 GUID. Bytes after the request headers are retained until the server handshake is validated, so
+the first frame is not lost when coalesced with the request in one TLS write. Client masking, server
+unmasking, text/binary frames, fragmentation and control frames are decoded with bounded frame and
+message sizes. A selected `Sec-WebSocket-Extensions` extension is reported but not decoded; in
+particular, permessage-deflate payloads are not presented as plaintext messages.
+
+HTTP/2 WebSockets are routed according to RFC 8441 rather than by guessing from raw TLS bytes.
+The server must first advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` (setting 0x8) with value 1. The
+client request must contain `:method = CONNECT`, `:protocol = websocket`, `:scheme`, `:path`,
+`:authority`, and `sec-websocket-version: 13`. The stream is activated only after a successful 2xx
+response. Thereafter, only DATA payloads belonging to that accepted stream enter a separate
+WebSocket framing state machine; other HTTP/2 streams on the same TLS connection remain HTTP/2.
+Stream resets, connection shutdown, capture gaps, state eviction and both-direction stream closure
+discard the associated tunnel state. This follows RFC 8441's per-stream tunnel model; it does not
+treat the whole HTTP/2 connection as a WebSocket connection.
+
+The implementation follows the per-stream negotiation model in [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441)
+and the behavior exposed by the [nghttp2 reference implementation](https://github.com/nghttp2/nghttp2);
+no nghttp2 code or native dependency is bundled into the Frida agent. The decoder does not currently
+implement permessage-deflate decompression, other negotiated WebSocket extensions, or full Engine.IO /
 Socket.IO packet parsing. A text message equal to `2`, `3`, `0{...}`, `40...` or `42...` is annotated
-only as a protocol candidate; the WebSocket handshake and follow-up packets are required to confirm
-Engine.IO or Socket.IO. HTTP/2 and WebSocket are separate decoders; HTTP/2 DATA bodies may still be
-content-encoded (for example, GZIP) or serialized in a binary application format. Raw TLS capture and
-protocol decoding remain separate layers; successful TLS capture does not imply every application
-protocol is decoded.
+only as a protocol candidate; handshake and follow-up packets are required to confirm Engine.IO or
+Socket.IO. HTTP/2 DATA bodies may still be content-encoded (for example, GZIP) or serialized in a
+binary application format. Raw TLS capture and protocol decoding remain separate layers; successful
+TLS capture does not imply every application protocol is decoded.
