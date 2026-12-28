@@ -441,7 +441,8 @@ static void scenarioLogsAndTabs() {
   CHECK(hasItem("Stop"));
   for (int i = 0; i < 3000; i++) {                          // a large log must stay cheap (clipper)
     std::lock_guard<std::mutex> lk(G.mtx);
-    G.recordLog.push_back({"com.ex.Foo.m" + std::to_string(i) + "() = 1", "com.ex.Foo", std::string(), {}});
+    G.recordLog.push_back({"com.ex.Foo.m" + std::to_string(i) + "() = 1", "com.ex.Foo", std::string(),
+                           std::string(), std::string(), false, {}});
   }
   settle();
   clearSent();
@@ -467,7 +468,9 @@ static void scenarioLogsAndTabs() {
   CHECK(hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
   CHECK(hasItem("[RECEIVE] HTTP/2 200 GET /index [api.example.test]"));
   tap("[SEND] HTTP/2 GET /index [api.example.test]"); settle();
-  CHECK(hasItem("OBSERVED METHOD / CALL SEQUENCE"));
+  // TextDisabled headings are draw-only and have no ImGui item ID. Verify the
+  // details window through its real controls and the selectable captured stack frame.
+  CHECK(hasItem("Copy text"));
   CHECK(hasItem("okhttp3.Call.execute(Call.java:1)"));
   clearSent();
   tap("Copy text");

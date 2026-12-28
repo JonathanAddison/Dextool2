@@ -456,7 +456,8 @@ void route(const json& j) {
     MemberUI& mu = w.mu[jx::str(c, "m")];
     mu.calling = false;
     mu.callResult = (jx::flag(j, "ok") ? "= " : "ERROR: ") + jx::str(j, "text");
-    mu.callLog.push_back({mu.callResult, jx::str(j, "cls"), std::string(), {}});
+    mu.callLog.push_back({mu.callResult, jx::str(j, "cls"), std::string(), std::string(),
+                          std::string(), false, {}});
     while (mu.callLog.size() > 20) mu.callLog.pop_front();
   } else if (t == "classes") {
     w.results = jx::strs(j, "items");
