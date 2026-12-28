@@ -397,7 +397,7 @@ function safeJson(value) { try { return JSON.stringify(value); } catch (e) { ret
 
 function makeDirection() {
   return {
-    buffer: new Uint8Array(0), prefaceChecked: false, synced: false, skipRemaining: 0,
+    buffer: new Uint8Array(0), prefaceChecked: false, synced: false, skipRemaining: 0, stack: [],
     hpack: new HpackDecoder(), continuation: null, maxFrameSize: 16384
   };
 }
@@ -443,12 +443,12 @@ export class Http2Decoder {
     this.eventCount = 0;
     this.eventSecond = 0;
   }
-  emit(conn, text, preview) {
+  emit(conn, text, preview, extra = {}) {
     const sec = Math.floor(Date.now() / 1000);
     if (sec !== this.eventSecond) { this.eventSecond = sec; this.eventCount = 0; }
-    if (this.eventCount >= MAX_PROTOCOL_EVENTS_PER_SECOND) return;
-    this.eventCount++;
-    try { this.onEvent({ text, preview: preview || '', stack: [] }); } catch (e) { /* monitor must not affect target */ }
+    if (this.eventCount >= MAX_PROTOCOL_EVENTS_PER_SECOND && !extra.network) return;
+    if (!extra.network) this.eventCount++;
+    try { this.onEvent({ text, preview: preview || '', stack: [], ...extra }); } catch (e) { /* monitor must not affect target */ }
   }
   connection(meta) {
     const now = Date.now();
@@ -474,6 +474,7 @@ export class Http2Decoder {
     if (!meta || (meta.direction !== 'read' && meta.direction !== 'write') || !(meta.bytes instanceof Uint8Array)) return;
     const c = this.connection(meta);
     const d = c.dirs[meta.direction];
+    if (Array.isArray(meta.stack) && meta.stack.length) d.stack = meta.stack.slice(0, 16);
     if (meta.totalLength > meta.bytes.length) {
       this.emit(c, 'HTTP/2 capture gap fd=' + c.fd + ' direction=' + meta.direction,
         'TLS payload was truncated (' + meta.bytes.length + '/' + meta.totalLength + '). HTTP/2 framing and HPACK state for this connection were reset to avoid decoding across missing bytes.');
@@ -568,14 +569,14 @@ export class Http2Decoder {
       if (c.streams.size >= MAX_STREAMS) {
         const first = c.streams.keys().next(); if (!first.done) c.streams.delete(first.value);
       }
-      s = { id, write: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false },
-        read: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false }, created: Date.now() };
+      s = { id, write: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false, stack: [] },
+        read: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false, stack: [] }, created: Date.now() };
       c.streams.set(id, s);
     }
     return s;
   }
   frame(c, direction, d, type, flags, stream, p) {
-    if (type === 0) return this.data(c, direction, stream, flags, p);
+    if (type === 0) return this.data(c, direction, d, stream, flags, p);
     if (type === 1) return this.headers(c, direction, d, stream, flags, p, false);
     if (type === 2) {
       if (p.length !== 5) throw new Error('PRIORITY length must be 5');
@@ -648,7 +649,7 @@ export class Http2Decoder {
     } else end = p.length;
     if (flags & 32) { if (end - start < 5) throw new Error('truncated HEADERS priority'); start += 5; }
     const fragment = p.slice(start, end);
-    const pending = { stream, push, endStream: !push && (flags & 1) !== 0, promised: 0, block: new Uint8Array(0) };
+    const pending = { stream, push, endStream: !push && (flags & 1) !== 0, promised: 0, block: new Uint8Array(0), stack: d.stack.slice(0, 16) };
     this.appendHeaderFragment(c, direction, d, pending, fragment, flags);
   }
   pushPromise(c, direction, d, stream, flags, p) {
@@ -661,7 +662,7 @@ export class Http2Decoder {
     } else end = p.length;
     if (end - start < 4) throw new Error('truncated promised stream id');
     const promised = readU32(p, start) & 0x7fffffff; start += 4;
-    const pending = { stream, push: true, promised, endStream: false, block: new Uint8Array(0) };
+    const pending = { stream, push: true, promised, endStream: false, block: new Uint8Array(0), stack: d.stack.slice(0, 16) };
     this.appendHeaderFragment(c, direction, d, pending, p.slice(start, end), flags);
   }
   appendHeaderFragment(c, direction, d, pending, fragment, flags) {
@@ -680,6 +681,7 @@ export class Http2Decoder {
     const id = pending.push ? pending.promised : pending.stream;
     const s = this.stream(c, id);
     const part = s[direction];
+    if (pending.stack && pending.stack.length) part.stack = pending.stack.slice(0, 16);
     const isTrailers = Object.keys(part.headers).length > 0 && !Object.keys(map).some(k => k.charAt(0) === ':');
     if (isTrailers) Object.assign(part.headers, map); else part.headers = map;
     part.hpackPartial = part.hpackPartial || d.hpack.lastIncomplete;
@@ -694,10 +696,11 @@ export class Http2Decoder {
       (d.hpack.lastIncomplete ? '\nHPACK is partial: the monitor missed prior dynamic-table updates; unknown indexed fields were omitted, not guessed.' : ''));
     if (pending.endStream) this.finish(c, direction, s);
   }
-  data(c, direction, stream, flags, p) {
+  data(c, direction, d, stream, flags, p) {
     if (!stream) throw new Error('DATA frame on stream zero');
     const payload = this.stripPadding(p, flags, 0);
     const s = this.stream(c, stream), part = s[direction];
+    if (d.stack.length) part.stack = d.stack.slice(0, 16);
     appendBody(part, payload);
     if (flags & 1) this.finish(c, direction, s);
   }
@@ -716,6 +719,16 @@ export class Http2Decoder {
       ? '\nContent-Length mismatch: header=' + expectedLength + ' captured=' + part.body.length : '';
     const preview = 'fd=' + c.fd + ' host=' + host + '\n' + safeJson(part.headers) + '\n' +
       bodyPreview(part.body, part.headers) + (part.bodyTruncated ? '\nBody capture truncated at ' + MAX_BODY_BYTES + ' bytes.' : '') + lengthNote;
+    const requestMethod = s.write.headers[':method'] || part.headers[':method'] || '?';
+    const requestPath = s.write.headers[':path'] || part.headers[':path'] || '?';
+    const networkDirection = direction === 'write' ? 'send' : 'receive';
+    const networkTitle = direction === 'write'
+      ? '[SEND] HTTP/2  ' + requestMethod + ' ' + requestPath + '  [' + (host || 'host unknown') + ']'
+      : '[RECEIVE] HTTP/2  ' + (part.headers[':status'] || '?') + '  ' + requestMethod + ' ' + requestPath + '  [' + (host || 'host unknown') + ']';
+    const detailTitle = direction === 'write' ? 'HTTP/2 REQUEST' : 'HTTP/2 RESPONSE';
+    this.emit(c, networkTitle, detailTitle + '\nstream=' + s.id + '\n' + preview, {
+      network: true, direction: networkDirection, protocol: 'HTTP/2', stack: part.stack.slice(0, 16), stream: s.id
+    });
     this.emit(c, 'HTTP/2 ' + kind + ' END_STREAM stream=' + s.id + status + method + path +
       ' host=' + host + ' body=' + part.body.length + ' encoding=' + enc, preview);
     if (s.write.ended && s.read.ended) {

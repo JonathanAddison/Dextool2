@@ -57,7 +57,7 @@ struct FieldInfo { std::string n, ln, mods, t, v, key; bool st = false; };
 struct CtorInfo { std::vector<std::string> p; int ov = -1; std::string label; };
 struct InstanceInfo { long long h = 0; std::string label; };
 struct StackFrame { std::string c, s; };
-struct LogEntry { std::string text, cls, preview; std::vector<StackFrame> stack; };
+struct LogEntry { std::string text, cls, preview, direction, protocol; bool networkItem = false; std::vector<StackFrame> stack; };
 
 // ---- argument editor. Wire value per argument: {k:"skip"|"null"|"prim"|"str"|"obj", v?, h?}
 struct ArgEditor {
@@ -155,7 +155,7 @@ struct AppState {
   std::map<std::string, PatchRec> patches;
   std::map<std::string, HookRec> hooks;
   std::map<std::string, TrackRec> tracks;
-  std::deque<LogEntry> recordLog, monitorLog, scriptLog;
+  std::deque<LogEntry> recordLog, monitorLog, monitorItems, scriptLog;
   std::vector<std::pair<std::string, long long>> dumped;
   std::deque<std::pair<std::string, float>> toasts;
   Settings cfg;

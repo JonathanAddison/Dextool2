@@ -458,12 +458,28 @@ static void scenarioLogsAndTabs() {
   agentSays(json{{"t", "status"}, {"k", "recorder"}, {"on", false}});
 
   tap("Monitor"); settle();
-  agentSays(json{{"t", "log"}, {"ch", "monitor"}, {"text", "TLS write fd=3 len=19"}, {"preview", "GET /index HTTP/1.1"},
+  agentSays(json{{"t", "log"}, {"ch", "network"}, {"direction", "send"}, {"protocol", "HTTP/2"},
+                 {"text", "[SEND] HTTP/2 GET /index [api.example.test]"}, {"preview", "GET /index HTTP/2"},
                  {"stack", {{{"c", "okhttp3.Call"}, {"s", "okhttp3.Call.execute(Call.java:1)"}}}}});
-  tap("TLS write fd=3 len=19"); settle();
+  agentSays(json{{"t", "log"}, {"ch", "network"}, {"direction", "receive"}, {"protocol", "HTTP/2"},
+                 {"text", "[RECEIVE] HTTP/2 200 GET /index [api.example.test]"}, {"preview", ":status: 200"},
+                 {"stack", {{{"c", "okhttp3.Call"}, {"s", "okhttp3.Call.execute(Call.java:2)"}}}}});
+  CHECK(hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
+  CHECK(hasItem("[RECEIVE] HTTP/2 200 GET /index [api.example.test]"));
+  tap("[SEND] HTTP/2 GET /index [api.example.test]"); settle();
+  CHECK(hasItem("OBSERVED METHOD / CALL SEQUENCE"));
+  CHECK(hasItem("okhttp3.Call.execute(Call.java:1)"));
   clearSent();
   tap("Copy text");
   CHECK(waitSent("clip"));
+  CHECK(jx::str(lastSent("clip"), "text").find("GET /index") != std::string::npos);
+  tap("Close"); settle();
+
+  tap("Show raw TLS / protocol events"); settle();
+  agentSays(json{{"t", "log"}, {"ch", "monitor"}, {"text", "TLS write fd=3 len=19"}, {"preview", "GET /index HTTP/1.1"},
+                 {"stack", {{{"c", "okhttp3.Call"}, {"s", "okhttp3.Call.execute(Call.java:1)"}}}}});
+  tap("TLS write fd=3 len=19"); settle();
+  clearSent(); tap("Copy text"); CHECK(waitSent("clip"));
   CHECK(jx::str(lastSent("clip"), "text").find("GET /index") != std::string::npos);
   tap("Close"); settle();
 

@@ -127,6 +127,7 @@ bool g_selectClasses = false;
 int g_themeApplied = -1;
 LogEntry g_detail;
 bool g_detailShow = false, g_detailFocus = false;
+bool g_monitorRaw = false;
 
 void applyTheme() {
   if (g_themeApplied == G.cfg.theme) return;
@@ -178,6 +179,8 @@ void showDetail(const LogEntry& e) {
 void drawStack(const std::vector<StackFrame>& st) {
   for (size_t i = 0; i < st.size(); i++) {
     ImGui::PushID((int)i);
+    ImGui::TextDisabled("%02zu", i + 1);
+    ImGui::SameLine();
     const bool javaClass = !st[i].c.empty() && st[i].c.find('.') != std::string::npos &&
                            st[i].c.find('/') == std::string::npos && st[i].c.size() < 240 &&
                            st[i].c.compare(st[i].c.size() > 3 ? st[i].c.size() - 3 : 0, 3, ".so") != 0;
@@ -418,12 +421,16 @@ void route(const json& j) {
     e.text = jx::str(j, "text");
     e.cls = jx::str(j, "cls");
     e.preview = jx::str(j, "preview");
+    e.direction = jx::str(j, "direction");
+    e.protocol = jx::str(j, "protocol");
+    e.networkItem = ch == "network";
     for (const auto& f : jx::arr(j, "stack")) e.stack.push_back({jx::str(f, "c"), jx::str(f, "s")});
     if (ch == "track") {
       auto it = G.tracks.find(jx::str(j, "id"));
       if (it != G.tracks.end()) { it->second.log.push_back(e); capLog(it->second.log); }
     } else if (ch == "record") { G.recordLog.push_back(e); capLog(G.recordLog); }
     else if (ch == "monitor") { G.monitorLog.push_back(e); capLog(G.monitorLog); }
+    else if (ch == "network") { G.monitorItems.push_back(e); capLog(G.monitorItems); }
     else { G.scriptLog.push_back(e); capLog(G.scriptLog); }
     return;
   }
@@ -637,6 +644,28 @@ void tabRecorder() {
   drawLog("##log", G.recordLog, LogKind::Record, H(14));
 }
 
+void drawMonitorItems(const std::deque<LogEntry>& items, float height) {
+  ImGui::BeginChild("##network-items", ImVec2(-FLT_MIN, height), true, ImGuiWindowFlags_HorizontalScrollbar);
+  const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f;
+  ImGuiListClipper clip;
+  clip.Begin((int)items.size());
+  while (clip.Step()) {
+    for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+      const LogEntry& e = items[(size_t)i];
+      ImGui::PushID(i);
+      const ImVec4 color = e.direction == "send"
+        ? ImVec4(0.20f, 0.88f, 0.42f, 1.0f)
+        : ImVec4(1.0f, 0.30f, 0.30f, 1.0f);
+      ImGui::PushStyleColor(ImGuiCol_Text, color);
+      if (ImGui::Selectable(e.text.c_str())) showDetail(e);
+      ImGui::PopStyleColor();
+      ImGui::PopID();
+    }
+  }
+  if (atBottom) ImGui::SetScrollHereY(1.0f);
+  ImGui::EndChild();
+}
+
 void tabMonitor() {
   if (!G.monitorOn) {
     if (ImGui::Button("Start")) post(json{{"t", "monitor"}, {"on", true}});
@@ -644,11 +673,16 @@ void tabMonitor() {
     post(json{{"t", "monitor"}, {"on", false}});
   }
   ImGui::SameLine();
-  if (ImGui::Button("Clear")) G.monitorLog.clear();
+  if (ImGui::Button("Clear")) { G.monitorItems.clear(); G.monitorLog.clear(); }
   ImGui::SameLine();
   ImGui::TextDisabled("%s", G.monitorOn ? "monitoring" : "stopped");
-  ImGui::TextDisabled("TLS plaintext capture plus incremental HTTP/2/HPACK decoding. Tap TLS events for hex + ASCII and HTTP/2 events for decoded headers / stream details. GZIP/Brotli bodies are identified but not decompressed by the agent.");
-  drawLog("##ml", G.monitorLog, LogKind::Monitor, H(16));
+  int sent = 0, received = 0;
+  for (const auto& e : G.monitorItems) { if (e.direction == "send") sent++; else if (e.direction == "receive") received++; }
+  ImGui::TextDisabled("Application traffic   sent: %d   received: %d", sent, received);
+  ImGui::TextDisabled("Green = app TO server; red = server TO app. Tap an item for the observed call sequence and decoded headers/body. HTTP/2, HPACK and WebSocket frames are decoded where recognized.");
+  drawMonitorItems(G.monitorItems, H(g_monitorRaw ? 9 : 13));
+  if (ImGui::SmallButton(g_monitorRaw ? "Hide raw TLS / protocol events" : "Show raw TLS / protocol events")) g_monitorRaw = !g_monitorRaw;
+  if (g_monitorRaw) drawLog("##ml", G.monitorLog, LogKind::Monitor, H(7));
 }
 
 void tabScript() {
@@ -1063,15 +1097,27 @@ void drawDetail(ImGuiIO& io) {
     const float footer = ImGui::GetFrameHeightWithSpacing() + 8.0f * d;
     ImGui::BeginChild("##detail-content", ImVec2(-FLT_MIN, std::max(40.0f, ImGui::GetContentRegionAvail().y - footer)), true,
                       ImGuiWindowFlags_HorizontalScrollbar);
-    ImGui::TextWrapped("%s", g_detail.text.c_str());
-    if (!g_detail.preview.empty()) {
+    if (g_detail.networkItem) {
+      ImGui::TextDisabled("OBSERVED METHOD / CALL SEQUENCE");
+      ImGui::TextWrapped("%s", g_detail.direction == "send" ? "Application TO server" : "Server TO application");
+      if (!g_detail.stack.empty()) {
+        ImGui::TextDisabled("Stack order: TLS/network boundary TO callers. Java class names are clickable.");
+        drawStack(g_detail.stack);
+      } else {
+        ImGui::TextWrapped("No caller stack was available at this capture boundary. The traffic direction and protocol data are still shown below.");
+      }
       ImGui::Separator();
-      ImGui::TextUnformatted(g_detail.preview.c_str());
-    }
-    if (!g_detail.stack.empty()) {
-      ImGui::Separator();
-      ImGui::TextDisabled("caller stack (Java frames are clickable; native frames are informational)");
-      drawStack(g_detail.stack);
+      ImGui::TextDisabled("DECODED NETWORK DETAILS");
+      ImGui::TextWrapped("%s", g_detail.text.c_str());
+      if (!g_detail.preview.empty()) { ImGui::Separator(); ImGui::TextUnformatted(g_detail.preview.c_str()); }
+    } else {
+      ImGui::TextWrapped("%s", g_detail.text.c_str());
+      if (!g_detail.preview.empty()) { ImGui::Separator(); ImGui::TextUnformatted(g_detail.preview.c_str()); }
+      if (!g_detail.stack.empty()) {
+        ImGui::Separator();
+        ImGui::TextDisabled("caller stack (Java frames are clickable; native frames are informational)");
+        drawStack(g_detail.stack);
+      }
     }
     ImGui::EndChild();
     if (ImGui::Button("Copy text")) copyText(g_detail.preview.empty() ? g_detail.text : g_detail.text + "\n" + g_detail.preview);

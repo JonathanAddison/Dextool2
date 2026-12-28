@@ -5,11 +5,11 @@
 import Java from 'frida-java-bridge';
 import { diag } from './util.js';
 import { Http2Decoder } from './http2-monitor.js';
+import { WebSocketDecoder } from './websocket-monitor.js';
 
 const MAX_CAPTURE_BYTES = 64 * 1024;
 const MAX_DISPLAY_BYTES = 4096;
 const MAX_EVENTS_PER_SECOND = 96;
-const MAX_TRACE_INTERVAL_MS = 2500;
 const MODULE_POLL_MS = 1000;
 const TLS_HINT = /(ssl|crypto|conscrypt|cronet|boring|wolf|mbed|gnutls|tls|flutter|unity)/i;
 const SSL_NAME_TYPE_HOST = 0;
@@ -26,7 +26,6 @@ const SSL_ERROR_NAMES = {
   5: 'SYSCALL', 6: 'ZERO_RETURN', 7: 'WANT_CONNECT', 8: 'WANT_ACCEPT',
   9: 'WANT_ASYNC', 10: 'WANT_ASYNC_JOB', 11: 'WANT_CLIENT_HELLO_CB', 12: 'WANT_RETRY_VERIFY'
 };
-const MAX_TRACE_THREADS = 512;
 
 let state = null;
 const symbolTables = new WeakMap();
@@ -240,6 +239,22 @@ function currentThreadId() {
   try { return Process.getCurrentThreadId(); } catch (e) { return 0; }
 }
 
+// Conscrypt's Java boundary is a safe place to collect the real Java caller chain.
+// Native Interceptor callbacks never call into Java; they use native backtraces instead.
+function captureJavaStack() {
+  const out = [];
+  try {
+    if (Java.vm.tryGetEnv() === null) return out;
+    const frames = Java.use('java.lang.Thread').currentThread().getStackTrace();
+    for (let i = 0; i < frames.length && out.length < 16; i++) {
+      const c = String(frames[i].getClassName());
+      if (c === 'java.lang.Thread' || c.startsWith('re.tool.')) continue;
+      out.push({ c, s: str(frames[i]).slice(0, 240) });
+    }
+  } catch (e) { /* Java stack unavailable on this TLS implementation */ }
+  return out;
+}
+
 function makeModuleMeta(mod) {
   return {
     getFd: makeNative(mod, 'SSL_get_fd', 'int', ['pointer']),
@@ -280,6 +295,20 @@ function connectionMeta(ssl, metaFns) {
 
 function now() { return Date.now(); }
 
+function observedStack(info) {
+  const symbol = str(info.symbol, 'TLS API');
+  const dot = symbol.lastIndexOf('.');
+  const boundaryClass = dot > 0 ? symbol.slice(0, dot) : str(info.module, 'native TLS');
+  const boundary = { c: boundaryClass, s: 'TLS ' + info.direction + ' ' + symbol };
+  const out = [boundary];
+  for (const frame of Array.isArray(info.stack) ? info.stack : []) {
+    if (!frame || typeof frame.s !== 'string') continue;
+    if (out.length >= 17) break;
+    if (frame.s !== boundary.s) out.push({ c: str(frame.c), s: frame.s.slice(0, 240) });
+  }
+  return out;
+}
+
 function allowEvent(st) {
   const t = now();
   if (t - st.rateStart >= 1000) {
@@ -300,6 +329,7 @@ function allowEvent(st) {
     st.rateDropped++;
     // Missing a TLS plaintext chunk invalidates incremental HTTP/2 framing/HPACK.
     if (st.http2Decoder) st.http2Decoder.reset();
+    if (st.webSocketDecoder) st.webSocketDecoder.reset();
     if (st.http2Queue) st.http2Queue.length = 0;
     return false;
   }
@@ -339,16 +369,18 @@ function makeEvent(st, info, reserved = false) {
       (info.libraryError !== undefined && info.libraryError !== null ? '\nTLS library error=' + info.libraryError : '') +
       (info.error ? '\n' + info.error : '')
     : formatPayload(info.bytes, info.length);
-  st.onEvent({ text: parts.join(' '), preview, stack: info.stack || [] });
+  const stack = observedStack(info);
+  st.onEvent({ text: parts.join(' '), preview, stack });
   // Decode protocol bytes asynchronously so HPACK/Huffman work does not extend
   // the native TLS interceptor callback. Queue entries own bounded JS snapshots.
   if (!info.failed && info.bytes && info.length > 0 && st.http2Decoder) {
     if (st.http2Queue.length >= 128) {
       st.http2Queue.length = 0;
       st.http2Decoder.reset();
+      if (st.webSocketDecoder) st.webSocketDecoder.reset();
       try {
-        st.onEvent({ text: 'HTTP/2 decoder queue overflow',
-          preview: 'Protocol decoding fell behind TLS capture. All HTTP/2 connection and HPACK state was reset to avoid emitting misleading headers.', stack: [] });
+        st.onEvent({ text: 'Protocol decoder queue overflow',
+          preview: 'Protocol decoding fell behind TLS capture. HTTP/2/HPACK and WebSocket framing state were reset to avoid emitting misleading messages.', stack: [] });
       } catch (e) { /* instrumentation must not affect target */ }
     }
     st.http2Queue.push({
@@ -357,7 +389,8 @@ function makeEvent(st, info, reserved = false) {
       host: meta.host,
       direction: info.direction,
       bytes: info.bytes.slice(),
-      totalLength: info.length
+      totalLength: info.length,
+      stack
     });
     if (!st.http2Scheduled) {
       st.http2Scheduled = true;
@@ -373,6 +406,8 @@ function drainHttp2Queue(st) {
     const item = st.http2Queue.shift();
     try { st.http2Decoder.feed(item); }
     catch (e) { diag('HTTP/2 decoder callback failed: ' + str(e)); }
+    try { st.webSocketDecoder.feed(item); }
+    catch (e) { diag('WebSocket decoder callback failed: ' + str(e)); }
     count++;
   }
   if (st.http2Queue.length) setImmediate(() => drainHttp2Queue(st));
@@ -413,16 +448,7 @@ function installClassicApi(st, mod, metaFns, symbol, direction, extended, transp
         }
         this._d2_requested = (extended || lengthIsSizeT) ? sizeTArg(args[2]) : boundedInt(args[2]);
         this._d2_ptr = args[1];
-        this._d2_stack = [];
-        const last = st.traceAt.get(thread) || 0;
-        if (this._d2_captureAllowed && now() - last >= MAX_TRACE_INTERVAL_MS) {
-          if (st.traceAt.size >= MAX_TRACE_THREADS && !st.traceAt.has(thread)) {
-            const oldest = st.traceAt.keys().next();
-            if (!oldest.done) st.traceAt.delete(oldest.value);
-          }
-          st.traceAt.set(thread, now());
-          this._d2_stack = captureNativeStack(this.context);
-        }
+        this._d2_stack = this._d2_captureAllowed ? captureNativeStack(this.context) : [];
         // A write buffer belongs to the caller. Snapshot it before the native call;
         // reading it later in onLeave would depend on the caller's buffer lifetime.
         this._d2_writeBytes = direction === 'write' && this._d2_captureAllowed ? copyBytes(this._d2_ptr, this._d2_requested) : null;
@@ -748,6 +774,7 @@ function installJavaTlsOverload(st, className, methodName, ov, cfg) {
     const offset = cfg.offsetIndex !== undefined ? javaLongToNumber(args[cfg.offsetIndex]) : 0;
     const array = cfg.arrayIndex !== undefined ? args[cfg.arrayIndex] : null;
     const address = cfg.pointerIndex !== undefined ? nativePtrFromJavaLong(args[cfg.pointerIndex]) : null;
+    const stack = captureAllowed ? captureJavaStack() : [];
     const before = cfg.direction === 'write' && captureAllowed
       ? (cfg.kind === 'array' ? copyJavaBytes(array, offset, requested) : copyBytes(address, requested))
       : null;
@@ -772,7 +799,7 @@ function installJavaTlsOverload(st, className, methodName, ov, cfg) {
               result: 'exception',
               error: str(e),
               threadId: thread,
-              stack: []
+              stack
             }, true);
           } catch (ignored) { /* preserve the application's original exception */ }
         }
@@ -802,7 +829,7 @@ function installJavaTlsOverload(st, className, methodName, ov, cfg) {
             transport: (st.metaHints.get(callKey) || {}).transport || (cfg.kind === 'array' ? 'Conscrypt-byte-array' : 'Conscrypt-direct-buffer'),
             result: transferred,
             threadId: thread,
-            stack: []
+            stack
           }, true);
         } else {
           const hint = st.metaHints.get(callKey) || {};
@@ -821,7 +848,7 @@ function installJavaTlsOverload(st, className, methodName, ov, cfg) {
             failed: true,
             error: hint.error || (transferred === -2 ? 'WANT_READ' : (transferred === -3 ? 'WANT_WRITE' : '')),
             threadId: thread,
-            stack: []
+            stack
           }, true);
         }
       } catch (e) { /* instrumentation must not change the result */ }
@@ -879,7 +906,6 @@ export function startTlsMonitor(onEvent) {
     depth: new Map(),
     javaCallKeys: new Set(),
     metaHints: new Map(),
-    traceAt: new Map(),
     hookCount: 0,
     hookedModules: 0,
     javaHooks: 0,
@@ -890,10 +916,14 @@ export function startTlsMonitor(onEvent) {
     rateCount: 0,
     rateDropped: 0,
     http2Decoder: null,
+    webSocketDecoder: null,
     http2Queue: [],
     http2Scheduled: false
   };
   st.http2Decoder = new Http2Decoder(event => {
+    if (st.active) st.onEvent(event);
+  });
+  st.webSocketDecoder = new WebSocketDecoder(event => {
     if (st.active) st.onEvent(event);
   });
   state = st;
@@ -952,6 +982,7 @@ export function stopTlsMonitor() {
   st.http2Queue.length = 0;
   st.http2Scheduled = false;
   if (st.http2Decoder) st.http2Decoder.reset();
+  if (st.webSocketDecoder) st.webSocketDecoder.reset();
   if (st.pollTimer !== null) { clearInterval(st.pollTimer); st.pollTimer = null; }
   if (st.observer !== null) {
     try { st.observer.detach(); } catch (e) { /* observer may already be detached */ }
@@ -967,7 +998,6 @@ export function stopTlsMonitor() {
   st.depth.clear();
   st.javaCallKeys.clear();
   st.metaHints.clear();
-  st.traceAt.clear();
   stopConscrypt(st);
   try { Interceptor.flush(); } catch (e) { /* ignore */ }
   state = null;

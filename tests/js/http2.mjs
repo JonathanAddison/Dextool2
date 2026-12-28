@@ -41,7 +41,8 @@ const server = fromHex(
   '000016010400000001885f8b1d75d0620d263d4c7441ea5886a8eb2127b0bf' +
   '00000b0001000000017b226f6b223a747275657d'
 );
-const meta = (direction, bytes) => ({ sslKey: '0x1234', fd: 42, host: 'api.example.test', direction, bytes, totalLength: bytes.length });
+const meta = (direction, bytes) => ({ sslKey: '0x1234', fd: 42, host: 'api.example.test', direction, bytes, totalLength: bytes.length,
+  stack: [{ c: 'com.example.ProfileApi', s: 'com.example.ProfileApi.loadProfile(ProfileApi.java:42)' }] });
 
 // Split the client preface, SETTINGS, HPACK block and frame headers across arbitrary TLS reads.
 for (let i = 0; i < client.length; i += 7) decoder.feed(meta('write', client.slice(i, i + 7)));
@@ -55,6 +56,14 @@ assert.match(text, /HTTP\/2 REQUEST END_STREAM stream=1/);
 assert.match(text, /HTTP\/2 RESPONSE END_STREAM stream=1 status=200/);
 assert.match(text, /HTTP\/2 EXCHANGE stream=1 GET \/v1\/profile -> 200/);
 assert.match(text, /"ok": true/);
+const outbound = events.find(e => e.network && e.direction === 'send');
+const inbound = events.find(e => e.network && e.direction === 'receive');
+assert.ok(outbound && inbound);
+assert.match(outbound.text, /SEND.*GET \/v1\/profile/);
+assert.match(inbound.text, /RECEIVE.*200/);
+assert.equal(outbound.protocol, 'HTTP/2');
+assert.equal(inbound.protocol, 'HTTP/2');
+assert.equal(outbound.stack[0].s, 'com.example.ProfileApi.loadProfile(ProfileApi.java:42)');
 
 // HEADERS blocks may span CONTINUATION frames; decode only after END_HEADERS.
 const continuationEvents = [];
@@ -114,4 +123,58 @@ assert.ok(events.slice(before).some(e => /capture gap/.test(e.text)));
 
 decoder.reset();
 assert.equal(decoder.connections.size, 0);
-process.stdout.write('HTTP/2 decoder: 19 assertions passed\n');
+process.stdout.write('HTTP/2 decoder: request/response event and stack fixtures passed\n');
+
+// WebSocket framing: server text is red/receive; client-masked text is green/send.
+const { WebSocketDecoder } = await import('../../agent/websocket-monitor.js');
+const wsEvents = [];
+const ws = new WebSocketDecoder(e => wsEvents.push(e));
+const wsStack = [{ c: 'com.example.SocketApi', s: 'com.example.SocketApi.read(SocketApi.java:8)' }];
+ws.feed({ sslKey: '0x55', fd: 55, host: 'wss.example.test', direction: 'read',
+  bytes: fromHex('810132'), totalLength: 3, stack: wsStack });
+assert.equal(wsEvents.length, 1);
+assert.equal(wsEvents[0].direction, 'receive');
+assert.match(wsEvents[0].text, /WebSocket TEXT/);
+assert.match(wsEvents[0].preview, /Text payload:\n2/);
+assert.match(wsEvents[0].preview, /Possible Engine.IO v4 ping/);
+assert.equal(wsEvents[0].stack[0].c, 'com.example.SocketApi');
+const payload = [0x68 ^ 1, 0x69 ^ 2]; // masked "hi"
+const clientFrame = new Uint8Array([0x81, 0x82, 1, 2, 3, 4, ...payload]);
+ws.feed({ sslKey: '0x55', fd: 55, host: 'wss.example.test', direction: 'write',
+  bytes: clientFrame.slice(0, 4), totalLength: 4, stack: wsStack });
+ws.feed({ sslKey: '0x55', fd: 55, host: 'wss.example.test', direction: 'write',
+  bytes: clientFrame.slice(4), totalLength: clientFrame.length - 4, stack: wsStack });
+assert.equal(wsEvents.length, 2);
+assert.equal(wsEvents[1].direction, 'send');
+assert.match(wsEvents[1].text, /hi/);
+// A split HTTP/1.1 Upgrade handshake can share a TLS chunk with the first WS frame.
+const handshakeEvents = [];
+const handshakeWs = new WebSocketDecoder(e => handshakeEvents.push(e));
+const hs = new TextEncoder().encode('GET /socket HTTP/1.1\r\nHost: wss.example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+const firstChunk = hs.slice(0, 2);
+const secondChunk = new Uint8Array(hs.length - 2 + clientFrame.length);
+secondChunk.set(hs.slice(2)); secondChunk.set(clientFrame, hs.length - 2);
+handshakeWs.feed({ sslKey: '0x56', fd: 56, host: 'wss.example.test', direction: 'write', bytes: firstChunk, totalLength: firstChunk.length, stack: wsStack });
+handshakeWs.feed({ sslKey: '0x56', fd: 56, host: 'wss.example.test', direction: 'write', bytes: secondChunk, totalLength: secondChunk.length, stack: wsStack });
+assert.equal(handshakeEvents.length, 2);
+assert.match(handshakeEvents[0].text, /WebSocket upgrade GET \/socket/);
+assert.equal(handshakeEvents[0].direction, 'send');
+assert.equal(handshakeEvents[1].direction, 'send');
+// Fragmented text is only surfaced after its final continuation frame.
+const fragmentedEvents = [];
+const fragmentedWs = new WebSocketDecoder(e => fragmentedEvents.push(e));
+fragmentedWs.feed({ sslKey: '0x57', fd: 57, host: 'wss.example.test', direction: 'read',
+  bytes: fromHex('010168'), totalLength: 3, stack: wsStack });
+assert.equal(fragmentedEvents.length, 0);
+fragmentedWs.feed({ sslKey: '0x57', fd: 57, host: 'wss.example.test', direction: 'read',
+  bytes: fromHex('800169'), totalLength: 3, stack: wsStack });
+assert.equal(fragmentedEvents.length, 1);
+assert.match(fragmentedEvents[0].preview, /Text payload:\nhi/);
+ws.reset();
+fragmentedWs.reset();
+handshakeWs.reset();
+handshakeWs.reset();
+assert.equal(ws.connections.size, 0);
+assert.equal(handshakeWs.connections.size, 0);
+assert.equal(fragmentedWs.connections.size, 0);
+process.stdout.write('WebSocket decoder: frame, masking, fragmentation, and handshake fixtures passed\n');

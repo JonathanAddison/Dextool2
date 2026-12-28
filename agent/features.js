@@ -243,7 +243,12 @@ export function monitor(on) {
   if (monitorOn) { toast('monitor already running'); return; }
 
   const tls = startTlsMonitor(event => {
-    emit({ t: 'log', ch: 'monitor', text: event.text, preview: event.preview || '', stack: event.stack || [] });
+    if (event.network) {
+      emit({ t: 'log', ch: 'network', direction: event.direction || '', protocol: event.protocol || '',
+        text: event.text || 'Network event', preview: event.preview || '', stack: event.stack || [] });
+    } else {
+      emit({ t: 'log', ch: 'monitor', text: event.text, preview: event.preview || '', stack: event.stack || [] });
+    }
   });
 
   let urlOk = false;

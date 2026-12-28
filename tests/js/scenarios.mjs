@@ -701,10 +701,13 @@ test('features: Conscrypt fallback captures direct-buffer and heap ByteBuffer pa
   assert.ok(directWrite.implementation);
   assert.ok(heapRead.implementation);
 
+  model.stack = [{ c: 'com.example.ProfileApi', m: 'loadProfile', s: 'com.example.ProfileApi.loadProfile(ProfileApi.java:42)' }];
   directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 8, {});
   let e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_write_direct/.test(x.text)).at(-1);
   assert.match(e.text, /len=5 captured=5/);
   assert.match(e.preview, /44 49 52 45 43/); // DIRECT
+  assert.equal(e.stack[0].s, 'TLS write com.android.org.conscrypt.NativeCrypto.ENGINE_SSL_write_direct');
+  assert.ok(e.stack.some(f => f.s === 'com.example.ProfileApi.loadProfile(ProfileApi.java:42)'));
 
   const bytes = new Array(16).fill(0);
   heapRead.implementation.call({}, '8738', bytes, 2, 8, {});
@@ -784,6 +787,10 @@ test('features: TLS events feed the incremental HTTP/2 decoder through the exist
   const logs = sentOf('log').filter(x => x.ch === 'monitor');
   assert.ok(logs.some(x => /TLS write SSL_write/.test(x.text)));
   assert.ok(logs.some(x => /HTTP\/2 REQUEST HEADERS stream=77 GET \/profile\/stats hpack=partial/.test(x.text)));
+  const network = sentOf('log').filter(x => x.ch === 'network');
+  assert.equal(network.length, 1);
+  assert.equal(network[0].direction, 'send');
+  assert.match(network[0].text, /SEND] HTTP\/2.*GET \/profile\/stats/);
   features.monitor(false);
   assert.ok(host.attached.every(x => x.detached));
 });
