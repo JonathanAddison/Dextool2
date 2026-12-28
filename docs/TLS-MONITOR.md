@@ -99,9 +99,10 @@ The JavaScript scenario tests mock Frida's runtime and Java bridge; they validat
 hex/ASCII formatting and truncation, per-second event throttling, `_ex` byte counts, nested wrapper
 de-duplication, TLS error/EOF reporting, late module discovery and listener cleanup. The separate
 HTTP/2 fixtures validate RFC Huffman decoding, HPACK dynamic indexing, fragmented TLS/frame input,
-CONTINUATION assembly, stream/request/response parsing, the supplied stream-77 capture and reset on
-truncated input. These tests do not replace testing against the target device's ART, actual TLS
-library build, ABI, or workload.
+CONTINUATION assembly, stream/request/response parsing, the supplied stream-77 and stream-31/33
+captures, mid-connection HPACK recovery, SETTINGS-ACK table-size handling, bounded GZIP previews,
+truncated-body rejection and reset after capture loss. These tests do not replace testing against
+the target device's ART, actual TLS library build, ABI, or workload.
 
 For a real capture, start Monitor before generating the target app's traffic. Tap an event to inspect
 its payload. Interpret `captured < len` as a deliberately truncated capture or an unreadable portion,
@@ -133,30 +134,46 @@ PING, GOAWAY, WINDOW_UPDATE and CONTINUATION. HEADERS/PUSH_PROMISE continuation 
 reassembled before HPACK decoding. HPACK includes the RFC static table, per-direction dynamic
 tables, indexed/literal representations, table-size updates and the complete RFC Huffman code
 alphabet. Dynamic tables are separate for each direction; peer SETTINGS are applied to the
-opposite-direction decoder. Request and response streams are correlated by stream ID. If the
-monitor starts after a peer has populated its HPACK dynamic table, static and literal fields are
-salvaged while unknown dynamic references are omitted; the event is marked `hpack=partial`. A zero
-header-table-size update can re-establish a known empty table. The decoder never substitutes guessed
-header names or values.
+opposite-direction decoder only when the corresponding SETTINGS ACK is observed. A reduced
+`SETTINGS_HEADER_TABLE_SIZE` is enforced on the encoder direction after that ACK, and the next
+header block must begin with a legal table-size update.
 
-DATA payloads are reassembled per stream and direction up to the configured body cap. Text and
-JSON bodies are previewed; `content-encoding: gzip` and `br` are identified but are not decompressed
-in the Frida agent. Binary bodies get a bounded hex preview. HEADERS, trailers, stream resets,
-connection shutdown, SETTINGS and framing/HPACK errors are surfaced as raw Monitor events.
+Request and response streams are correlated by stream ID. When capture starts after a peer has
+populated its HPACK dynamic table, static and independently decodable literal fields are salvaged;
+unknown dynamic references are omitted, never guessed, and the block is marked `hpack=partial`.
+The decoder also tracks newly observed dynamic entries after attachment. It can resume resolving
+known newest entries while the older table tail remains unknown, and it clears the unknown tail only
+when a zero-size update or observed insertions prove that the old entries have been evicted. A
+missing SETTINGS/ACK history or capture gap marks the affected compression context unknown rather
+than assuming an empty table. The state and eviction model is cross-checked against the HPACK decoder and dynamic-table implementation in [nghttp2 (`lib/nghttp2_hd.c`)](https://github.com/nghttp2/nghttp2/blob/master/lib/nghttp2_hd.c); no native nghttp2 code or dependency is bundled into the Frida agent. See [RFC 7541, Sections 4.2 and 4.3](https://datatracker.ietf.org/doc/html/rfc7541#section-4.2) for the table-size and eviction rules. The decoder never substitutes guessed header names or values.
+
+DATA payloads are reassembled per stream and direction up to the 64 KiB raw-body cap. Text and
+JSON bodies are previewed directly. On Android, completed `content-encoding: gzip` bodies are
+expanded through `java.util.zip.GZIPInputStream` in the deferred protocol-processing queue (never
+inside a native TLS interceptor). The decompressed output is capped at 256 KiB; the captured
+compressed body remains the source record, and the UI preview reports both compressed and expanded
+sizes. Truncated bodies are not decompressed. The adapter uses the Android [GZIPInputStream API](https://developer.android.com/reference/java/util/zip/GZIPInputStream). Unsupported encodings such as Brotli (`br`), invalid
+GZIP streams, missing Java runtime access, and expansion-limit failures remain explicit states; the
+raw compressed bytes are retained. Binary bodies get a bounded hex preview. HEADERS, trailers,
+stream resets, connection shutdown, SETTINGS and framing/HPACK errors are surfaced as raw Monitor
+events.
 
 Safety bounds are deliberate: 16 live connections, 32 streams per connection, 256 KiB maximum
-frame (plus one 64 KiB TLS chunk, approximately 320 KiB total incremental buffer), 64 KiB HPACK header block/list,
-64 KiB body capture per stream direction, and 96
-protocol events per second. A truncated TLS snapshot, dropped TLS event, queue overflow or framing
-buffer overflow invalidates the affected decoder state; it is reset rather than continuing with a
-corrupted HPACK table and emitting misleading headers. State expires after 120 seconds of inactivity.
+frame (plus one 64 KiB TLS chunk, approximately 320 KiB total incremental buffer), 64 KiB HPACK
+header block/list, 64 KiB body capture per stream direction, 256 KiB decompressed output per body,
+and 96 protocol events per second. A truncated TLS snapshot, dropped TLS event, queue overflow or
+framing-buffer overflow invalidates framing, stream correlation and compression/SETTINGS state
+that could have been affected. Invalidation is deferred off native interceptor callbacks. State
+expires after 120 seconds of inactivity.
 
 The decoder can synchronize from the HTTP/2 connection preface or from a plausible frame boundary
-when capture starts mid-connection. Mid-connection HPACK decoding may be partial if earlier dynamic
-table updates were missed; static and literal fields remain available when independently decodable. It
-does not decode HTTP/3/QUIC, Brotli/GZIP payload contents, application-level encryption, or arbitrary
-proprietary framing. It also cannot recover bytes that were not captured because the TLS monitor was
-started late or a capture limit was reached.
+when capture starts mid-connection. Mid-connection HPACK decoding remains partial wherever the
+prior dynamic-table history is unavailable; observed newest entries can be recovered, but headers
+that existed only before capture cannot be reconstructed. GZIP decompression does not recover
+ciphertext or bytes omitted by the TLS capture limits. The monitor does not decode HTTP/3/QUIC,
+Brotli payload contents, application-level encryption, or arbitrary proprietary framing. It also
+cannot recover bytes that were not captured because the TLS monitor was started late or a capture
+limit was reached.
 
 ## Capture interpretation: WebSocket and other protocols
 

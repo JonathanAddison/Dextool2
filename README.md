@@ -100,7 +100,7 @@ widgets through ImGui's test-engine hooks and checking the JSON that reaches the
   plus known Conscrypt `NativeCrypto` direct/heap/byte-array entry points. It cannot promise visibility
   into custom TLS implementations, hidden/stripped ABIs, QUIC/HTTP3, kernel traffic, or stacks that
   bypass these entry points. `URL.openConnection` is connection metadata, not HTTP payload capture.
-  HTTP/2/HPACK and WebSocket frame boundaries are decoded incrementally where recognized; GZIP/Brotli bodies are identified but not decompressed, and Engine.IO/Socket.IO parsing is not yet implemented. Java Conscrypt stacks show Java caller frames; native TLS stacks show native symbols only. See [docs/TLS-MONITOR.md](docs/TLS-MONITOR.md) for capture semantics, limits and interpretation.
+  HTTP/2/HPACK and WebSocket frame boundaries are decoded incrementally where recognized; completed GZIP bodies are decompressed on Android with a 256 KiB output cap (Brotli remains unsupported), and Engine.IO/Socket.IO parsing is not yet implemented. Java Conscrypt stacks show Java caller frames; native TLS stacks show native symbols only. See [docs/TLS-MONITOR.md](docs/TLS-MONITOR.md) for capture semantics, limits and interpretation.
 * ImGui has no touch-drag scrolling: long lists scroll with their (enlarged) scrollbar.
 * Only Latin glyphs are loaded; other scripts in class names / strings show as `?`.
 * Field patch / watch work on static primitive and `String` fields only.

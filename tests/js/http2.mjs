@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { Http2Decoder, __http2Internals } from '../../agent/http2-monitor.js';
 
 const fromHex = value => new Uint8Array(value.match(/[0-9a-f]{2}/gi).map(x => parseInt(x, 16)));
@@ -28,6 +29,87 @@ assert.equal(lateAttach.desynced, false);
 assert.deepEqual(lateAttach.decode(fromHex('3fe11f')), []); // restore the peer's table limit to 4096
 assert.deepEqual(lateAttach.decode(inserted), [['x-test', 'abc']]);
 assert.deepEqual(lateAttach.decode(fromHex('be')), [['x-test', 'abc']]);
+
+// A late-attached decoder can still learn new entries. It resolves the known
+// dynamic-table prefix while never guessing older entries that predate capture.
+const recovering = new __http2Internals.HpackDecoder();
+assert.deepEqual(recovering.decode(fromHex('be')), []);
+assert.equal(recovering.desynced, true);
+const encodeIndexedNameLiteral = value => {
+  const bytes = new TextEncoder().encode(value);
+  return new Uint8Array([0x44, bytes.length, ...bytes]); // incremental index, static name index 4 (:path)
+};
+const firstKnownValue = 'after-capture';
+assert.deepEqual(recovering.decode(encodeIndexedNameLiteral(firstKnownValue)), [[':path', firstKnownValue]]);
+assert.equal(recovering.desynced, true); // older, unobserved table entries still exist
+assert.deepEqual(recovering.decode(fromHex('be')), [[':path', firstKnownValue]]);
+assert.equal(recovering.lastIncomplete, false); // this block's reference is known
+let newestValue = firstKnownValue;
+for (let i = 0; i < 48; i++) {
+  newestValue = 'observed-entry-' + String(i).padStart(2, '0') + '-'.repeat(48);
+  recovering.decode(encodeIndexedNameLiteral(newestValue));
+}
+assert.equal(recovering.desynced, false); // enough observed inserts evicted all pre-capture state
+assert.deepEqual(recovering.decode(fromHex('be')), [[':path', newestValue]]);
+
+// An incremental literal with an unknown dynamic name still inserts an unknown
+// slot; later known literals must not be assigned the wrong dynamic index.
+const unknownName = new __http2Internals.HpackDecoder();
+const unknownNameBlock = fromHex('7e036e6577'); // incremental index, unknown dynamic name at index 62, value "new"
+assert.deepEqual(unknownName.decode(unknownNameBlock), []);
+assert.equal(unknownName.lastIncomplete, true);
+const knownAfterUnknown = 'safe-newest';
+assert.deepEqual(unknownName.decode(encodeIndexedNameLiteral(knownAfterUnknown)), [[':path', knownAfterUnknown]]);
+assert.deepEqual(unknownName.decode(fromHex('be')), [[':path', knownAfterUnknown]]);
+assert.equal(unknownName.lastIncomplete, false);
+assert.deepEqual(unknownName.decode(fromHex('bf')), []); // index 63 is still unknown
+assert.equal(unknownName.lastIncomplete, true);
+
+// A reduced SETTINGS_HEADER_TABLE_SIZE is applied when the peer ACK is seen;
+// the encoder must then begin its next block with a size update.
+const constrained = new __http2Internals.HpackDecoder();
+constrained.setAllowedSize(0);
+assert.throws(() => constrained.decode(fromHex('82')), /table size update required/);
+assert.deepEqual(constrained.decode(fromHex('2082')), [[':method', 'GET']]);
+assert.equal(constrained.currentMax, 0);
+
+// SETTINGS_HEADER_TABLE_SIZE is enforced only after the peer ACK. The
+// direction receiving the ACK is the encoder whose next header block must
+// carry the size update.
+const settingsEvents = [];
+const settingsDecoder = new Http2Decoder(e => settingsEvents.push(e));
+const settingsPreface = fromHex('505249202a20485454502f322e300d0a0d0a534d0d0a0d0a');
+const emptySettings = makeFrame(4, 0, 0);
+const zeroTableSetting = makeFrame(4, 0, 0, fromHex('000100000000'));
+const settingsMeta = (direction, bytes) => ({ sslKey: 'settings-ssl', fd: 41, host: 'api.example.test', direction, bytes, totalLength: bytes.length, stack: [] });
+settingsDecoder.feed(settingsMeta('write', new Uint8Array([...settingsPreface, ...emptySettings])));
+settingsDecoder.feed(settingsMeta('read', zeroTableSetting));
+// Before ACK, the old 4096-byte encoder limit remains valid.
+settingsDecoder.feed(settingsMeta('write', makeFrame(1, 5, 1, fromHex('828784'))));
+assert.ok(settingsEvents.some(e => /HTTP\/2 REQUEST HEADERS stream=1/.test(e.text)));
+// Client ACK acknowledges the server's SETTINGS, constraining client->server HPACK.
+settingsDecoder.feed(settingsMeta('write', makeFrame(4, 1, 0)));
+settingsDecoder.feed(settingsMeta('write', makeFrame(1, 5, 3, fromHex('828784'))));
+assert.ok(settingsEvents.some(e => /HTTP\/2 SETTINGS ACK write/.test(e.text) && /HEADER_TABLE_SIZE=0/.test(e.preview)));
+assert.ok(settingsEvents.some(e => /table size update required after SETTINGS acknowledgement/.test(e.preview)));
+// A size update at the start of the next header block re-establishes the table.
+settingsDecoder.feed(settingsMeta('write', makeFrame(1, 5, 5, fromHex('20828784'))));
+assert.ok(settingsEvents.some(e => /HTTP\/2 REQUEST HEADERS stream=5/.test(e.text)));
+settingsDecoder.reset();
+
+// Starting capture mid-connection must be marked unknown even when the first
+// header block contains only static/literal fields and never touches an old
+// dynamic entry. Otherwise the UI would falsely imply complete HPACK history.
+const midAttachEvents = [];
+const midAttachDecoder = new Http2Decoder(e => midAttachEvents.push(e));
+const midAttachMeta = (direction, bytes) => ({ sslKey: 'mid-attach-ssl', fd: 40,
+  host: 'api.example.test', direction, bytes, totalLength: bytes.length, stack: [] });
+midAttachDecoder.feed(midAttachMeta('write', makeFrame(1, 5, 1, fromHex('828744052f6c617465'))));
+assert.ok(midAttachEvents.some(e => /HTTP\/2 REQUEST HEADERS stream=1 GET \/late/.test(e.text)));
+assert.equal(midAttachDecoder.connections.get('mid-attach-ssl|40').dirs.write.hpack.desynced, true);
+midAttachDecoder.feed(midAttachMeta('write', makeFrame(1, 5, 3, fromHex('bf8287'))));
+assert.ok(midAttachEvents.some(e => /hpack=partial/.test(e.text)));
+midAttachDecoder.reset();
 
 const events = [];
 const decoder = new Http2Decoder(e => events.push(e));
@@ -115,6 +197,143 @@ assert.match(captureText, /x-cache: BYPASS/);
 assert.match(captureText, /content-encoding: gzip/);
 assert.match(captureText, /content-encoding=gzip; decompression is not performed/);
 assert.match(captureText, /hpack=partial/); // request dynamic table was populated before capture began
+
+// Exact request HEADERS frames from the newer api.speh.ir capture. The first
+// three pseudo-headers are independently decodable; dynamic references are
+// omitted because the capture begins after the request-side table was seeded.
+const userCaptureEvents = [];
+const userCaptureDecoder = new Http2Decoder(e => userCaptureEvents.push(e));
+const profile31 = fromHex('00001601050000001f82048a62bb0f29a82b0848d28fc787c6c5c4c3c2bfbe');
+const coins33 = fromHex('0000150105000000218204896087354862bb0c42ffc787c6c5c4c3c2bfbe');
+userCaptureDecoder.feed({ ...meta('write', profile31), sslKey: 'speh-new-ssl', fd: 47, host: 'api.speh.ir' });
+userCaptureDecoder.feed({ ...meta('write', coins33), sslKey: 'speh-new-ssl', fd: 47, host: 'api.speh.ir' });
+const userCaptureText = userCaptureEvents.map(e => e.text + '\n' + e.preview).join('\n');
+assert.match(userCaptureText, /GET \/profile\/stats/);
+assert.match(userCaptureText, /GET \/coins\/price/);
+assert.match(userCaptureText, /HTTP\/2 REQUEST HEADERS stream=31/);
+assert.match(userCaptureText, /HTTP\/2 REQUEST HEADERS stream=33/);
+assert.match(userCaptureText, /hpack=partial/);
+assert.equal(userCaptureDecoder.connections.get('speh-new-ssl|47').dirs.write.hpack.desynced, true);
+
+// Losing one direction invalidates both HPACK histories' negotiation context,
+// the pending SETTINGS/ACK pairing and stream correlation. The next frames
+// are parsed afresh but cannot claim a synchronized compression table.
+const gapEvents = [];
+const gapDecoder = new Http2Decoder(e => gapEvents.push(e));
+const gapMeta = (direction, bytes, totalLength = bytes.length) => ({
+  sslKey: 'gap-ssl', fd: 48, host: 'api.example.test', direction, bytes, totalLength, stack: []
+});
+gapDecoder.feed(gapMeta('write', new Uint8Array([...settingsPreface, ...emptySettings])));
+gapDecoder.feed(gapMeta('write', makeFrame(1, 5, 1, fromHex('828784'))));
+gapDecoder.feed(gapMeta('write', fromHex('000000040000000000'), 99));
+assert.ok(gapEvents.some(e => /capture gap/.test(e.text)));
+const gapConn = gapDecoder.connections.get('gap-ssl|48');
+assert.equal(gapConn.settingsSequenceKnown, false);
+assert.equal(gapConn.dirs.write.hpack.desynced, true);
+assert.equal(gapConn.dirs.read.hpack.limitUncertain, true);
+gapDecoder.feed(gapMeta('write', makeFrame(1, 5, 3, fromHex('be828784'))));
+assert.ok(gapEvents.some(e => /hpack=partial/.test(e.text)));
+// Queue/rate-limit loss invalidates all live sessions but retains HTTP/2
+// protocol ownership so following TLS chunks cannot fall through to WS.
+gapDecoder.invalidateAll('test queue overflow');
+assert.equal(gapDecoder.connections.size, 1);
+assert.equal(gapDecoder.isHttp2({ sslKey: 'gap-ssl', fd: 48 }), true);
+assert.equal(gapDecoder.connections.get('gap-ssl|48').dirs.write.hpack.limitUncertain, true);
+gapDecoder.reset();
+
+// GZIP response bodies are decompressed only after the HTTP/2 stream completes.
+// The production Frida adapter uses Android GZIPInputStream; this Node fixture
+// injects zlib so the protocol decoder remains runtime-independent and testable.
+const gzipEvents = [];
+const gzipDecoder = new Http2Decoder(e => gzipEvents.push(e), {
+  decompressBody(bytes, coding, maxOutputBytes) {
+    assert.equal(coding, 'gzip');
+    const result = new Uint8Array(gunzipSync(bytes));
+    if (result.length > maxOutputBytes) throw new Error('test output limit exceeded');
+    return result;
+  }
+});
+const gzipPreface = fromHex('505249202a20485454502f322e300d0a0d0a');
+const gzipSettings = makeFrame(4, 0, 0);
+const gzipRequest = makeFrame(1, 5, 5, fromHex('828784'));
+const stringLiteral = value => {
+  const b = new TextEncoder().encode(value);
+  if (b.length >= 127) throw new Error('test HPACK literal too long');
+  return [b.length, ...b];
+};
+const literalHeader = (name, value) => [0x00, ...stringLiteral(name), ...stringLiteral(value)];
+const gzipResponseHeaders = new Uint8Array([
+  0x88, ...literalHeader('content-encoding', 'gzip'),
+  ...literalHeader('content-type', 'application/json')
+]);
+const jsonBody = new TextEncoder().encode(JSON.stringify({ balance: 12345, currency: 'IRR', active: true }));
+const gzipBody = new Uint8Array(gzipSync(jsonBody));
+const gzipMeta = (direction, bytes) => ({ sslKey: 'gzip-ssl', fd: 43, host: 'api.example.test', direction,
+  bytes, totalLength: bytes.length, stack: [] });
+gzipDecoder.feed(gzipMeta('write', new Uint8Array([...gzipPreface, ...gzipSettings, ...gzipRequest])));
+gzipDecoder.feed(gzipMeta('read', makeFrame(1, 4, 5, gzipResponseHeaders)));
+// Split the DATA frame across TLS reads to exercise reassembly before inflate.
+const gzipDataFrame = makeFrame(0, 1, 5, gzipBody);
+gzipDecoder.feed(gzipMeta('read', gzipDataFrame.slice(0, 13)));
+gzipDecoder.feed(gzipMeta('read', gzipDataFrame.slice(13)));
+const gzipText = gzipEvents.map(e => e.text + '\n' + e.preview).join('\n');
+assert.match(gzipText, /raw compressed bytes/);
+assert.match(gzipText, /decoded=\d+ bytes/);
+assert.match(gzipText, /"balance": 12345/);
+assert.match(gzipText, /"currency": "IRR"/);
+
+// A decompression expansion beyond the cap is rejected without replacing the
+// original captured body or allocating an unbounded output buffer.
+const limitedEvents = [];
+const limitedDecoder = new Http2Decoder(e => limitedEvents.push(e), {
+  decompressBody(bytes, coding, maxOutputBytes) {
+    const result = new Uint8Array(gunzipSync(bytes));
+    if (result.length > maxOutputBytes) throw new Error('test output limit exceeded');
+    return result;
+  }
+});
+const hugeGzipBody = new Uint8Array(gzipSync(new Uint8Array(256 * 1024 + 1).fill(0x41)));
+const limitedMeta = (direction, bytes) => ({ sslKey: 'limited-gzip-ssl', fd: 44, host: 'api.example.test', direction,
+  bytes, totalLength: bytes.length, stack: [] });
+limitedDecoder.feed(limitedMeta('write', new Uint8Array([...gzipPreface, ...gzipSettings, makeFrame(1, 5, 7, fromHex('828784'))])));
+limitedDecoder.feed(limitedMeta('read', makeFrame(1, 4, 7, gzipResponseHeaders)));
+limitedDecoder.feed(limitedMeta('read', makeFrame(0, 1, 7, hugeGzipBody)));
+const limitedText = limitedEvents.map(e => e.preview).join('\n');
+assert.match(limitedText, /decompression failed: test output limit exceeded/);
+assert.match(limitedText, /original compressed bytes retained/);
+
+// Truncated DATA must never be passed to the decompressor. Fill the 64 KiB
+// capture budget with legal 16 KiB HTTP/2 DATA frames, then add one byte.
+const truncatedEvents = [];
+let truncatedDecompressCalls = 0;
+const truncatedDecoder = new Http2Decoder(e => truncatedEvents.push(e), {
+  decompressBody() { truncatedDecompressCalls++; throw new Error('must not be called for truncated body'); }
+});
+const truncatedMeta = (direction, bytes) => ({ sslKey: 'truncated-gzip-ssl', fd: 45,
+  host: 'api.example.test', direction, bytes, totalLength: bytes.length, stack: [] });
+truncatedDecoder.feed(truncatedMeta('write', new Uint8Array([...gzipPreface, ...gzipSettings, makeFrame(1, 4, 11, fromHex('828784'))])));
+truncatedDecoder.feed(truncatedMeta('read', makeFrame(1, 4, 11, gzipResponseHeaders)));
+const fullDataChunk = new Uint8Array(16384).fill(0x41);
+for (let i = 0; i < 4; i++) truncatedDecoder.feed(truncatedMeta('read', makeFrame(0, 0, 11, fullDataChunk)));
+truncatedDecoder.feed(truncatedMeta('read', makeFrame(0, 1, 11, fromHex('41'))));
+assert.equal(truncatedDecompressCalls, 0);
+assert.match(truncatedEvents.map(e => e.preview).join('\n'), /decompression skipped because the captured body is truncated/);
+const truncatedPart = truncatedDecoder.connections.get('truncated-gzip-ssl|45').streams.get(11).read;
+assert.equal(truncatedPart.body.length, 64 * 1024);
+assert.equal('decodedBody' in truncatedPart, false);
+assert.equal(typeof truncatedPart.bodyPreviewText, 'string');
+truncatedDecoder.reset();
+
+// Unsupported encodings remain explicit; they are never shown as decoded text.
+const brEvents = [];
+const brDecoder = new Http2Decoder(e => brEvents.push(e));
+const brHeaders = new Uint8Array([0x88, ...literalHeader('content-encoding', 'br'),
+  ...literalHeader('content-type', 'application/json')]);
+brDecoder.feed({ ...gzipMeta('write', new Uint8Array([...gzipPreface, ...gzipSettings, makeFrame(1, 5, 9, fromHex('828784'))])), sslKey: 'br-ssl' });
+brDecoder.feed({ ...gzipMeta('read', makeFrame(1, 4, 9, brHeaders)), sslKey: 'br-ssl' });
+brDecoder.feed({ ...gzipMeta('read', makeFrame(0, 1, 9, fromHex('010203'))), sslKey: 'br-ssl' });
+assert.match(brEvents.map(e => e.preview).join('\n'), /decompression unsupported: unsupported content-coding br/);
+gzipDecoder.reset(); limitedDecoder.reset(); brDecoder.reset();
 
 // Truncated TLS snapshots must invalidate framing/HPACK state, never decode across a gap.
 const before = events.length;

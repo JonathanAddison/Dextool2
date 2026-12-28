@@ -309,6 +309,26 @@ function observedStack(info) {
   return out;
 }
 
+function scheduleProtocolInvalidation(st, reason) {
+  if (!st) return;
+  if (st.http2Queue) st.http2Queue.length = 0;
+  st.protocolInvalidationReason = reason;
+  if (st.protocolInvalidationScheduled) return;
+  st.protocolInvalidationScheduled = true;
+  // Queue invalidation work outside Interceptor callbacks. It walks decoder
+  // state and emits diagnostics, so it must not extend a native TLS callback.
+  setImmediate(() => {
+    st.protocolInvalidationScheduled = false;
+    if (!st.active) return;
+    const why = st.protocolInvalidationReason || 'protocol capture gap';
+    st.protocolInvalidationReason = '';
+    try { if (st.http2Decoder) st.http2Decoder.invalidateAll(why); }
+    catch (e) { diag('HTTP/2 state invalidation failed: ' + str(e)); }
+    try { if (st.webSocketDecoder) st.webSocketDecoder.reset(); }
+    catch (e) { diag('WebSocket state invalidation failed: ' + str(e)); }
+  });
+}
+
 function allowEvent(st) {
   const t = now();
   if (t - st.rateStart >= 1000) {
@@ -328,13 +348,54 @@ function allowEvent(st) {
   if (st.rateCount >= MAX_EVENTS_PER_SECOND) {
     st.rateDropped++;
     // Missing a TLS plaintext chunk invalidates incremental HTTP/2 framing/HPACK.
-    if (st.http2Decoder) st.http2Decoder.reset();
-    if (st.webSocketDecoder) st.webSocketDecoder.reset();
-    if (st.http2Queue) st.http2Queue.length = 0;
+    scheduleProtocolInvalidation(st, 'TLS monitor event rate limit dropped a plaintext chunk');
     return false;
   }
   st.rateCount++;
   return true;
+}
+
+// Decode Content-Encoding after the HTTP/2 stream has reached END_STREAM.
+// This helper is called only from the deferred protocol queue, never from a
+// native TLS interceptor callback. Java's GZIPInputStream is available on the
+// Android runtime and avoids adding a Node-only zlib dependency to the GumJS bundle.
+function gunzipWithJava(bytes, maxOutputBytes) {
+  if (!Java.available) throw new Error('Java runtime unavailable for GZIP decompression');
+  const limit = Math.max(0, Math.min(256 * 1024, Number(maxOutputBytes) || 0));
+  let decoded = null;
+  Java.performNow(() => {
+    const ByteArrayInputStream = Java.use('java.io.ByteArrayInputStream');
+    const GZIPInputStream = Java.use('java.util.zip.GZIPInputStream');
+    const ByteArrayOutputStream = Java.use('java.io.ByteArrayOutputStream');
+    let input = null, gzip = null, output = null;
+    try {
+      const signed = new Array(bytes.length);
+      for (let i = 0; i < bytes.length; i++) signed[i] = bytes[i] > 127 ? bytes[i] - 256 : bytes[i];
+      input = ByteArrayInputStream.$new(Java.array('byte', signed));
+      gzip = GZIPInputStream.$new(input);
+      output = ByteArrayOutputStream.$new(Math.min(limit, 8192));
+      const buffer = Java.array('byte', new Array(8192).fill(0));
+      const read = gzip.read.overload('[B', 'int', 'int');
+      const write = output.write.overload('[B', 'int', 'int');
+      for (;;) {
+        const count = read.call(gzip, buffer, 0, buffer.length);
+        if (count < 0) break;
+        if (count === 0) continue;
+        const nextSize = output.size() + count;
+        if (nextSize > limit) throw new Error('GZIP output exceeds ' + limit + ' byte limit');
+        write.call(output, buffer, 0, count);
+      }
+      const javaResult = output.toByteArray();
+      decoded = new Uint8Array(javaResult.length);
+      for (let i = 0; i < javaResult.length; i++) decoded[i] = Number(javaResult[i]) & 0xff;
+    } finally {
+      try { if (gzip !== null) gzip.close(); } catch (e) { /* ignore close failure */ }
+      try { if (input !== null) input.close(); } catch (e) { /* ignore close failure */ }
+      try { if (output !== null) output.close(); } catch (e) { /* ignore close failure */ }
+    }
+  });
+  if (!(decoded instanceof Uint8Array)) throw new Error('GZIP decompression returned no output');
+  return decoded;
 }
 
 function makeEvent(st, info, reserved = false) {
@@ -375,9 +436,7 @@ function makeEvent(st, info, reserved = false) {
   // the native TLS interceptor callback. Queue entries own bounded JS snapshots.
   if (!info.failed && info.bytes && info.length > 0 && st.http2Decoder) {
     if (st.http2Queue.length >= 128) {
-      st.http2Queue.length = 0;
-      st.http2Decoder.reset();
-      if (st.webSocketDecoder) st.webSocketDecoder.reset();
+      scheduleProtocolInvalidation(st, 'protocol decoder queue overflow dropped queued TLS chunks');
       try {
         st.onEvent({ text: 'Protocol decoder queue overflow',
           preview: 'Protocol decoding fell behind TLS capture. HTTP/2/HPACK and WebSocket framing state were reset to avoid emitting misleading messages.', stack: [] });
@@ -401,6 +460,10 @@ function makeEvent(st, info, reserved = false) {
 
 function drainHttp2Queue(st) {
   if (!st || !st.active) return;
+  if (st.protocolInvalidationScheduled) {
+    setImmediate(() => drainHttp2Queue(st));
+    return;
+  }
   let count = 0;
   while (st.http2Queue.length && count < 16) {
     const item = st.http2Queue.shift();
@@ -921,7 +984,9 @@ export function startTlsMonitor(onEvent) {
     http2Decoder: null,
     webSocketDecoder: null,
     http2Queue: [],
-    http2Scheduled: false
+    http2Scheduled: false,
+    protocolInvalidationScheduled: false,
+    protocolInvalidationReason: ''
   };
   st.webSocketDecoder = new WebSocketDecoder(event => {
     if (st.active) st.onEvent(event);
@@ -930,7 +995,11 @@ export function startTlsMonitor(onEvent) {
     if (st.active) st.onEvent(event);
   }, {
     onWebSocketData: meta => st.webSocketDecoder && st.webSocketDecoder.feedTunnel(meta),
-    onWebSocketClose: meta => st.webSocketDecoder && st.webSocketDecoder.closeTunnel(meta)
+    onWebSocketClose: meta => st.webSocketDecoder && st.webSocketDecoder.closeTunnel(meta),
+    decompressBody: (bytes, coding, maxOutputBytes) => {
+      if (coding !== 'gzip') throw new Error('unsupported content-coding ' + coding);
+      return gunzipWithJava(bytes, maxOutputBytes);
+    }
   });
   state = st;
   // Install existing-module hooks before enabling asynchronous discovery.

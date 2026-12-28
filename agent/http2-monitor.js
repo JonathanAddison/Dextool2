@@ -12,6 +12,7 @@ const MAX_HEADERS = 128;
 const MAX_DYNAMIC_TABLE = 64 * 1024;
 const MAX_STREAMS = 32;
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_DECOMPRESSED_BODY_BYTES = 256 * 1024;
 const MAX_PROTOCOL_EVENTS_PER_SECOND = 96;
 const STATIC_TABLE = [
   [':authority', ''],
@@ -253,27 +254,128 @@ class HpackDecoder {
     this.allowedSize = 4096;
     this.currentMax = 4096;
     this.desynced = false;
+    this.unknownTail = false;
+    this.limitUncertain = false;
+    this.needsSizeUpdate = false;
     this.lastIncomplete = false;
+  }
+  snapshot() {
+    return {
+      dynamic: this.dynamic.slice(), dynamicSize: this.dynamicSize,
+      allowedSize: this.allowedSize, currentMax: this.currentMax,
+      desynced: this.desynced, unknownTail: this.unknownTail,
+      limitUncertain: this.limitUncertain, needsSizeUpdate: this.needsSizeUpdate
+    };
+  }
+  restore(state) {
+    this.dynamic = state.dynamic;
+    this.dynamicSize = state.dynamicSize;
+    this.allowedSize = state.allowedSize;
+    this.currentMax = state.currentMax;
+    this.desynced = state.desynced;
+    this.unknownTail = state.unknownTail;
+    this.limitUncertain = state.limitUncertain;
+    this.needsSizeUpdate = state.needsSizeUpdate;
   }
   setAllowedSize(n) {
     this.allowedSize = Math.min(MAX_DYNAMIC_TABLE, Math.max(0, n));
-    if (this.currentMax > this.allowedSize) {
-      this.currentMax = this.allowedSize;
-      this.evict();
+    // SETTINGS_HEADER_TABLE_SIZE changes the peer's encoder limit only after
+    // its SETTINGS acknowledgement. The HPACK table itself changes when the
+    // encoder sends a size update at the beginning of a subsequent block.
+    if (!this.limitUncertain && this.currentMax > this.allowedSize) this.needsSizeUpdate = true;
+  }
+  markDesynced(preserveKnownPrefix = false) {
+    if (!preserveKnownPrefix) {
+      this.dynamic = [];
+      this.dynamicSize = 0;
     }
+    if (!this.unknownTail) this.dynamic.push(null);
+    this.unknownTail = true;
+    this.desynced = true;
+  }
+  markUnknownSettings() {
+    // The capture missed the SETTINGS/ACK history, so even the negotiated
+    // encoder table limit is unknown. Do not resolve dynamic indexes until
+    // an explicit table-size update (or a full table reset) is observed.
+    this.dynamic = [null];
+    this.dynamicSize = 0;
+    this.allowedSize = MAX_DYNAMIC_TABLE;
+    this.currentMax = MAX_DYNAMIC_TABLE;
+    this.unknownTail = true;
+    this.desynced = true;
+    this.limitUncertain = true;
+    this.needsSizeUpdate = false;
+  }
+  clearTable() {
+    this.dynamic = [];
+    this.dynamicSize = 0;
+    this.unknownTail = false;
+    this.desynced = false;
   }
   evict() {
     while (this.dynamicSize > this.currentMax && this.dynamic.length) {
       const old = this.dynamic.pop();
-      this.dynamicSize -= old.size;
+      if (old) this.dynamicSize -= old.size;
     }
+    if (this.dynamicSize < 0) this.dynamicSize = 0;
+  }
+  setCurrentSize(n) {
+    this.currentMax = n;
+    this.limitUncertain = false;
+    if (n === 0) {
+      this.clearTable();
+      return;
+    }
+    if (this.unknownTail) {
+      // The unknown entries are older than the known prefix and are evicted
+      // first. If the known prefix alone fills the new table, the unknown tail
+      // is provably gone and normal synchronized eviction can resume.
+      if (this.dynamicSize >= n) {
+        const marker = this.dynamic.indexOf(null);
+        this.dynamic = marker < 0 ? this.dynamic : this.dynamic.slice(0, marker);
+        this.unknownTail = false;
+        this.desynced = false;
+        this.evict();
+      }
+      return;
+    }
+    this.evict();
   }
   add(name, value) {
     const size = utf8ByteLength(name) + utf8ByteLength(value) + 32;
-    if (size > this.currentMax) { this.dynamic = []; this.dynamicSize = 0; return; }
+    if (size > this.currentMax) {
+      // RFC 7541 §4.4: an entry larger than the maximum empties the table.
+      this.clearTable();
+      return;
+    }
+    if (this.limitUncertain) {
+      // The actual table maximum could be lower than our local safety cap.
+      // Preserve the fact that an unknown entry was inserted, not its value.
+      this.addUnknown();
+      return;
+    }
     this.dynamic.unshift({ name, value, size });
     this.dynamicSize += size;
-    this.evict();
+    if (this.unknownTail && this.dynamicSize >= this.currentMax) {
+      const marker = this.dynamic.indexOf(null);
+      this.dynamic = marker < 0 ? this.dynamic : this.dynamic.slice(0, marker);
+      this.unknownTail = false;
+      this.desynced = false;
+    }
+    if (!this.unknownTail) this.evict();
+  }
+  addUnknown() {
+    if (this.currentMax === 0) {
+      this.clearTable();
+      return;
+    }
+    // An incremental literal whose indexed name was itself unavailable still
+    // inserts one dynamic-table entry. Keep an unknown slot at index 62 so
+    // subsequent known entries retain correct relative indexes.
+    this.dynamic = [null];
+    this.dynamicSize = 0;
+    this.unknownTail = true;
+    this.desynced = true;
   }
   get(index) {
     if (index <= 0) throw new Error('HPACK index zero');
@@ -287,37 +389,45 @@ class HpackDecoder {
   }
   decode(block) {
     this.lastIncomplete = false;
-    if (this.desynced) return this.decodeBestEffort(block);
+    const before = this.snapshot();
+    if (this.desynced) {
+      try { return this.decodeBestEffort(block); }
+      catch (e) { this.restore(before); throw e; }
+    }
     try {
       return this.decodeStrict(block);
     } catch (e) {
+      // decodeStrict may have applied earlier incremental literals in the same
+      // block. Restore before reparsing so the best-effort pass inserts them
+      // exactly once.
+      this.restore(before);
       const match = /HPACK index out of range: (\d+)/.exec(String(e && e.message || e));
       if (!match || Number(match[1]) <= STATIC_TABLE.length) throw e;
-      // A dynamic index outside the known table commonly means the monitor attached
-      // after earlier header blocks populated the peer's HPACK dynamic table.
-      // Do not invent values: salvage static/literal fields and mark the block partial.
-      this.dynamic = [];
-      this.dynamicSize = 0;
-      this.desynced = true;
+      this.markDesynced(true);
       this.lastIncomplete = true;
       return this.decodeBestEffort(block);
     }
   }
   decodeStrict(block) {
     const headers = [];
-    let pos = 0, listSize = 0, sawHeader = false;
+    let pos = 0, listSize = 0, sawHeader = false, sawSizeUpdate = false;
     while (pos < block.length) {
       const first = block[pos];
       let name = '', value = '';
       if (first & 128) {
+        if (this.needsSizeUpdate && !sawSizeUpdate) throw new Error('HPACK table size update required after SETTINGS acknowledgement');
         const n = readInteger(block, pos, 7); pos = n.pos;
         const e = this.get(n.value); name = e.name; value = e.value;
       } else if ((first & 224) === 32) {
         if (sawHeader) throw new Error('HPACK table size update after header field');
         const n = readInteger(block, pos, 5); pos = n.pos;
         if (n.value > this.allowedSize || n.value > MAX_DYNAMIC_TABLE) throw new Error('HPACK table size exceeds limit');
-        this.currentMax = n.value; this.evict(); continue;
+        this.setCurrentSize(n.value);
+        this.needsSizeUpdate = false;
+        sawSizeUpdate = true;
+        continue;
       } else {
+        if (this.needsSizeUpdate && !sawSizeUpdate) throw new Error('HPACK table size update required after SETTINGS acknowledgement');
         const incremental = (first & 192) === 64;
         const prefix = incremental ? 6 : 4;
         const n = readInteger(block, pos, prefix); pos = n.pos;
@@ -332,57 +442,59 @@ class HpackDecoder {
       if (listSize > MAX_HEADER_LIST || headers.length >= MAX_HEADERS) throw new Error('HPACK header list limit exceeded');
       headers.push([name, value]);
     }
+    if (this.needsSizeUpdate && !sawSizeUpdate) throw new Error('HPACK table size update missing after SETTINGS acknowledgement');
     return headers;
   }
   decodeBestEffort(block) {
     const headers = [];
-    let pos = 0, listSize = 0, sawHeader = false;
+    let pos = 0, listSize = 0, sawHeader = false, sawSizeUpdate = false;
     this.lastIncomplete = false;
     while (pos < block.length) {
       const first = block[pos];
       let name = '', value = '', nameKnown = true;
       if (first & 128) {
         const n = readInteger(block, pos, 7); pos = n.pos;
-        if (n.value <= STATIC_TABLE.length || !this.desynced) {
-          try { const e = this.get(n.value); name = e.name; value = e.value; }
-          catch (e) { this.dynamic = []; this.dynamicSize = 0; this.desynced = true; this.lastIncomplete = true; sawHeader = true; continue; }
-        } else {
-          // Dynamic entry is unavailable because its insertion history was missed.
-          this.lastIncomplete = true; sawHeader = true; continue;
+        try {
+          const e = this.get(n.value);
+          name = e.name; value = e.value;
+        } catch (e) {
+          this.lastIncomplete = true;
+          sawHeader = true;
+          continue;
         }
       } else if ((first & 224) === 32) {
         if (sawHeader) throw new Error('HPACK table size update after header field');
         const n = readInteger(block, pos, 5); pos = n.pos;
         if (n.value > this.allowedSize || n.value > MAX_DYNAMIC_TABLE) throw new Error('HPACK table size exceeds limit');
-        if (n.value === 0) {
-          this.dynamic = []; this.dynamicSize = 0; this.currentMax = 0; this.desynced = false;
-        } else {
-          this.currentMax = n.value;
-          this.desynced = true;
-        }
+        this.setCurrentSize(n.value);
+        this.needsSizeUpdate = false;
+        sawSizeUpdate = true;
         continue;
       } else {
         const incremental = (first & 192) === 64;
         const n = readInteger(block, pos, incremental ? 6 : 4); pos = n.pos;
         if (n.value === 0) {
           const s = readString(block, pos); name = s.value; pos = s.pos;
-        } else if (n.value <= STATIC_TABLE.length || !this.desynced) {
+        } else {
           try { name = this.get(n.value).name; }
-          catch (e) { this.dynamic = []; this.dynamicSize = 0; this.desynced = true; nameKnown = false; }
-        } else nameKnown = false;
+          catch (e) { nameKnown = false; this.lastIncomplete = true; }
+        }
         const v = readString(block, pos); value = v.value; pos = v.pos;
-        if (incremental && !this.desynced && nameKnown) this.add(name, value);
+        if (incremental) {
+          if (nameKnown) this.add(name, value);
+          else this.addUnknown();
+        }
       }
       sawHeader = true;
-      if (!nameKnown) { this.lastIncomplete = true; continue; }
+      if (!nameKnown) continue;
       listSize += utf8ByteLength(name) + utf8ByteLength(value) + 32;
       if (listSize > MAX_HEADER_LIST || headers.length >= MAX_HEADERS) throw new Error('HPACK header list limit exceeded');
       headers.push([name, value]);
     }
+    if (this.needsSizeUpdate && !sawSizeUpdate) throw new Error('HPACK table size update missing after SETTINGS acknowledgement');
     return headers;
   }
 }
-
 function concat(a, b) {
   if (!a.length) return b.slice();
   if (!b.length) return a;
@@ -402,29 +514,58 @@ function makeDirection() {
   };
 }
 
+function directionAfterCaptureGap(previous) {
+  const next = makeDirection();
+  // MAX_FRAME_SIZE is negotiated by the peer and may still be known even when
+  // bytes in this direction were lost. Preserve that parser bound, but never
+  // preserve framing or HPACK state across a missing byte range.
+  if (previous && Number.isInteger(previous.maxFrameSize)) next.maxFrameSize = previous.maxFrameSize;
+  if (previous) next.prefaceChecked = previous.prefaceChecked;
+  next.hpack.markDesynced();
+  return next;
+}
+
 function makeConnection(meta, now) {
   return {
     key: '', fd: meta.fd, host: meta.host, protocol: 'unknown', created: now, lastUsed: now,
     dirs: { write: makeDirection(), read: makeDirection() },
-    streams: new Map(), settings: { write: {}, read: {} }
+    streams: new Map(), settings: { write: {}, read: {} },
+    pendingSettings: { write: [], read: [] }, settingsSequenceKnown: false
   };
 }
 
-function bodyPreview(bytes, headers) {
-  if (!bytes.length) return 'Body: 0 bytes.';
-  const enc = (headers['content-encoding'] || '').toLowerCase();
+function plainBodyPreview(bytes, headers) {
   const type = (headers['content-type'] || '').toLowerCase();
-  if (enc.includes('gzip')) return 'Body: ' + bytes.length + ' captured bytes; content-encoding=gzip; decompression is not performed by the TLS agent.';
-  if (enc.includes('br')) return 'Body: ' + bytes.length + ' captured bytes; content-encoding=br; Brotli decompression is not performed by the TLS agent.';
-  if (type.includes('json') || type.startsWith('text/') || type.includes('xml')) {
+  if (type.includes('json') || type.startsWith('text/') || type.includes('xml') || type.includes('javascript')) {
     const text = utf8(bytes);
-    try { return 'Body JSON/text (' + bytes.length + ' bytes):\n' + JSON.stringify(JSON.parse(text), null, 2).slice(0, 12000); }
-    catch (e) { return 'Body text (' + bytes.length + ' bytes):\n' + text.slice(0, 12000); }
+    try { return 'JSON/text (' + bytes.length + ' bytes):\n' + JSON.stringify(JSON.parse(text), null, 2).slice(0, 12000); }
+    catch (e) { return 'Text (' + bytes.length + ' bytes):\n' + text.slice(0, 12000); }
   }
   const n = Math.min(bytes.length, 96);
   const hexBytes = [];
   for (let i = 0; i < n; i++) hexBytes.push(bytes[i].toString(16).padStart(2, '0'));
-  return 'Body: ' + bytes.length + ' bytes; binary preview=' + hexBytes.join(' ') + (bytes.length > n ? ' …' : '');
+  return 'Binary (' + bytes.length + ' bytes); preview=' + hexBytes.join(' ') + (bytes.length > n ? ' …' : '');
+}
+
+function bodyPreview(bytes, headers, decoded = null, bodyTruncated = false) {
+  if (!bytes.length) return 'Body: 0 bytes.';
+  const codings = String(headers['content-encoding'] || 'identity').toLowerCase()
+    .split(',').map(value => value.trim()).filter(value => value && value !== 'identity');
+  if (!codings.length) return 'Body: ' + bytes.length + ' bytes; ' + plainBodyPreview(bytes, headers);
+  const encoding = codings.join(', ');
+  if (bodyTruncated) return 'Body: ' + bytes.length + ' captured bytes; content-encoding=' + encoding +
+    '; decompression skipped because the captured body is truncated.';
+  if (!decoded || decoded.status === 'unavailable') {
+    return 'Body: ' + bytes.length + ' captured bytes; content-encoding=' + encoding +
+      '; decompression is not performed by the TLS agent.';
+  }
+  if (decoded.status !== 'decoded') {
+    return 'Body: ' + bytes.length + ' captured bytes; content-encoding=' + encoding +
+      '; decompression ' + decoded.status + ': ' + (decoded.message || 'unknown error') +
+      '; original compressed bytes retained.';
+  }
+  return 'Body: ' + bytes.length + ' raw compressed bytes; content-encoding=' + encoding +
+    '; decoded=' + decoded.bytes.length + ' bytes.\n' + plainBodyPreview(decoded.bytes, headers);
 }
 
 function appendBody(part, bytes) {
@@ -442,6 +583,7 @@ export class Http2Decoder {
     this.maxConnections = options.maxConnections || MAX_CONNECTIONS;
     this.onWebSocketData = typeof options.onWebSocketData === 'function' ? options.onWebSocketData : null;
     this.onWebSocketClose = typeof options.onWebSocketClose === 'function' ? options.onWebSocketClose : null;
+    this.decompressBody = typeof options.decompressBody === 'function' ? options.decompressBody : null;
     this.eventCount = 0;
     this.eventSecond = 0;
   }
@@ -481,7 +623,12 @@ export class Http2Decoder {
       this.emit(c, 'HTTP/2 capture gap fd=' + c.fd + ' direction=' + meta.direction,
         'TLS payload was truncated (' + meta.bytes.length + '/' + meta.totalLength + '). HTTP/2 framing and HPACK state for this connection were reset to avoid decoding across missing bytes.');
       this.closeTunnels(c);
-      c.dirs = { write: makeDirection(), read: makeDirection() };
+      c.dirs[meta.direction] = directionAfterCaptureGap(d);
+      const peerDirection = c.dirs[opposite(meta.direction)];
+      peerDirection.hpack.markUnknownSettings();
+      peerDirection.maxFrameSize = MAX_FRAME_BYTES;
+      c.pendingSettings = { write: [], read: [] };
+      c.settingsSequenceKnown = false;
       c.streams.clear();
       return;
     }
@@ -491,7 +638,13 @@ export class Http2Decoder {
       this.emit(c, 'HTTP/2 buffer limit exceeded fd=' + c.fd + ' direction=' + meta.direction,
         'Pending frame bytes exceeded the configured incremental-buffer cap; parser state was reset.');
       this.closeTunnels(c);
-      c.dirs[meta.direction] = makeDirection(); c.streams.clear(); return;
+      c.dirs[meta.direction] = directionAfterCaptureGap(d);
+      const peerDirection = c.dirs[opposite(meta.direction)];
+      peerDirection.hpack.markUnknownSettings();
+      peerDirection.maxFrameSize = MAX_FRAME_BYTES;
+      c.pendingSettings = { write: [], read: [] };
+      c.settingsSequenceKnown = false;
+      c.streams.clear(); return;
     }
     this.parse(c, meta.direction);
   }
@@ -512,6 +665,7 @@ export class Http2Decoder {
           d.buffer = d.buffer.slice(PREFACE.length);
           this.emit(c, 'HTTP/2 connection preface fd=' + c.fd, 'Client connection preface observed.');
           d.synced = true;
+          c.settingsSequenceKnown = true;
           c.protocol = 'HTTP/2'; c.protocolEvidence = 'client-preface';
         }
         d.prefaceChecked = true;
@@ -524,13 +678,20 @@ export class Http2Decoder {
           'A header block was interrupted by a non-matching frame; HPACK state for this direction was reset.');
         d.continuation = null;
         d.hpack = new HpackDecoder();
+        d.hpack.markDesynced();
       }
       const validType = type <= 9 || d.synced;
       const validStream = (type === 0 || type === 1 || type === 2 || type === 3 || type === 5 || type === 9) ? stream !== 0 : true;
       if (!validType || !validStream || len > 0xffffff) {
         if (!d.synced) { d.buffer = new Uint8Array(0); return; }
-        this.emit(c, 'HTTP/2 invalid frame header fd=' + c.fd, 'Invalid type/stream combination; parser direction reset.');
-        c.dirs[direction] = makeDirection(); return;
+        this.emit(c, 'HTTP/2 invalid frame header fd=' + c.fd, 'Invalid type/stream combination; parser direction reset and HPACK marked incomplete.');
+        c.dirs[direction] = directionAfterCaptureGap(d);
+        const peerDirection = c.dirs[opposite(direction)];
+        peerDirection.hpack.markUnknownSettings();
+        peerDirection.maxFrameSize = MAX_FRAME_BYTES;
+        c.pendingSettings = { write: [], read: [] };
+        c.settingsSequenceKnown = false;
+        c.streams.clear(); return;
       }
       if (!d.synced) {
         if ((type === 4 || type === 6 || type === 7) && stream !== 0) { d.buffer = new Uint8Array(0); return; }
@@ -545,11 +706,16 @@ export class Http2Decoder {
         } else if (type === 1 || type === 5 || type === 9) {
           // The skipped bytes may contain HPACK insertions or a continuation fragment.
           d.continuation = null;
-          d.hpack.dynamic = []; d.hpack.dynamicSize = 0; d.hpack.desynced = true;
+          d.hpack.markDesynced();
         } else if (type === 4) {
-          // A skipped SETTINGS payload may have changed the opposite encoder's table limit.
-          const peer = c.dirs[opposite(direction)].hpack;
-          peer.dynamic = []; peer.dynamicSize = 0; peer.desynced = true; peer.allowedSize = MAX_DYNAMIC_TABLE;
+          // A skipped SETTINGS payload may have changed the opposite encoder's
+          // HPACK table limit and/or frame-size limit. Treat that negotiation as
+          // unknown rather than retaining stale values.
+          const peerDirection = c.dirs[opposite(direction)];
+          peerDirection.hpack.markUnknownSettings();
+          peerDirection.maxFrameSize = MAX_FRAME_BYTES;
+          c.settingsSequenceKnown = false;
+          c.pendingSettings = { write: [], read: [] };
         }
         this.emit(c, 'HTTP/2 oversized frame ignored fd=' + c.fd + ' type=' + type + ' length=' + len,
           'Frame exceeds negotiated/configured parsing limit (' + d.maxFrameSize + '/' + MAX_FRAME_BYTES + ' bytes). Payload is skipped incrementally; affected stream/HPACK state is marked incomplete.');
@@ -564,7 +730,14 @@ export class Http2Decoder {
           'Frame type=' + type + ' stream=' + stream + ': ' + String(e && e.message || e));
         d.continuation = null;
         // HPACK compression errors make subsequent header blocks on this direction unsafe.
-        if (type === 1 || type === 5 || type === 9) d.hpack = new HpackDecoder();
+        if (type === 1 || type === 5 || type === 9) { d.hpack = new HpackDecoder(); d.hpack.markDesynced(); }
+        if (type === 4) {
+          const peerDirection = c.dirs[opposite(direction)];
+          peerDirection.hpack.markUnknownSettings();
+          peerDirection.maxFrameSize = MAX_FRAME_BYTES;
+          c.settingsSequenceKnown = false;
+          c.pendingSettings = { write: [], read: [] };
+        }
       }
     }
   }
@@ -595,8 +768,8 @@ export class Http2Decoder {
           c.streams.delete(first.value);
         }
       }
-      s = { id, h2WebSocketCandidate: false, h2WebSocketOpen: false, write: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false, stack: [] },
-        read: { headers: {}, body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, ended: false, stack: [] }, created: Date.now() };
+      s = { id, h2WebSocketCandidate: false, h2WebSocketOpen: false, write: { headers: Object.create(null), body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, hpackDesynced: false, bodyPreviewText: '', ended: false, stack: [] },
+        read: { headers: Object.create(null), body: new Uint8Array(0), bodyTruncated: false, hpackPartial: false, hpackDesynced: false, bodyPreviewText: '', ended: false, stack: [] }, created: Date.now() };
       c.streams.set(id, s);
     }
     return s;
@@ -623,20 +796,42 @@ export class Http2Decoder {
     if (type === 4) {
       if (stream !== 0 || (flags & 1 ? p.length !== 0 : p.length % 6 !== 0)) throw new Error('invalid SETTINGS frame');
       c.protocol = 'HTTP/2'; c.protocolEvidence = 'SETTINGS';
-      if (flags & 1) { this.emit(c, 'HTTP/2 SETTINGS ACK', 'Peer acknowledged settings.'); return; }
+      if (flags & 1) {
+        const origin = opposite(direction);
+        const queue = c.pendingSettings[origin];
+        if (!c.settingsSequenceKnown || !queue.length) {
+          c.dirs[direction].hpack.markUnknownSettings();
+          c.dirs[direction].maxFrameSize = MAX_FRAME_BYTES;
+          c.pendingSettings = { write: [], read: [] };
+          c.settingsSequenceKnown = false;
+          this.emit(c, 'HTTP/2 SETTINGS ACK ' + direction + ' (settings history unknown)',
+            'The capture did not observe a complete client-preface/SETTINGS sequence. The peer encoder limits cannot be paired safely; HPACK dynamic fields remain unknown until a valid table reset or enough observed table activity restores state.');
+          return;
+        }
+        const acknowledged = queue.shift();
+        if (acknowledged.headerTableSize !== undefined) c.dirs[direction].hpack.setAllowedSize(acknowledged.headerTableSize);
+        if (acknowledged.maxFrameSize !== undefined) c.dirs[direction].maxFrameSize = Math.min(acknowledged.maxFrameSize, MAX_FRAME_BYTES);
+        this.emit(c, 'HTTP/2 SETTINGS ACK ' + direction,
+          'Acknowledged peer SETTINGS from ' + origin + (acknowledged.headerTableSize !== undefined
+            ? '; HEADER_TABLE_SIZE=' + acknowledged.headerTableSize : '') +
+            (acknowledged.maxFrameSize !== undefined ? '; MAX_FRAME_SIZE=' + acknowledged.maxFrameSize : ''));
+        return;
+      }
       const applied = [];
+      const pending = {};
       for (let i = 0; i < p.length; i += 6) {
         const id = (p[i] << 8) | p[i + 1], value = readU32(p, i + 2);
         if (id === 8 && value !== 0 && value !== 1) throw new Error('SETTINGS_ENABLE_CONNECT_PROTOCOL must be 0 or 1');
         if (id === 8 && value === 0 && c.settings[direction][8] === 1) throw new Error('SETTINGS_ENABLE_CONNECT_PROTOCOL cannot be disabled after being enabled');
         applied.push(id + '=' + value);
         c.settings[direction][id] = value;
-        if (id === 1) c.dirs[opposite(direction)].hpack.setAllowedSize(value);
+        if (id === 1) pending.headerTableSize = value;
         if (id === 5) {
           if (value < 16384 || value > 16777215) throw new Error('SETTINGS_MAX_FRAME_SIZE out of range');
-          c.dirs[opposite(direction)].maxFrameSize = Math.min(value, MAX_FRAME_BYTES);
+          pending.maxFrameSize = value;
         }
       }
+      c.pendingSettings[direction].push(pending);
       this.emit(c, 'HTTP/2 SETTINGS ' + direction, applied.join(', ') || 'empty settings'); return;
     }
     if (type === 5) return this.pushPromise(c, direction, d, stream, flags, p);
@@ -705,11 +900,16 @@ export class Http2Decoder {
     if (pending.block.length > MAX_HEADER_BLOCK) throw new Error('HPACK header block exceeds cap');
     if (!(flags & 4)) { d.continuation = pending; return; }
     d.continuation = null;
+    // The client connection preface is the only evidence that this monitor
+    // observed the connection from its beginning. If the first header block is
+    // seen without that preface, prior dynamic-table entries may exist even
+    // when this block happens to use only static/literal representations.
+    if (!c.settingsSequenceKnown && !d.hpack.desynced) d.hpack.markDesynced();
     const headers = d.hpack.decode(pending.block);
     if (headers.some(pair => pair[0].charAt(0) === ':')) {
       c.protocol = 'HTTP/2'; c.protocolEvidence = 'HTTP/2 pseudo-header';
     }
-    const map = {};
+    const map = Object.create(null);
     for (const [k, v] of headers) {
       if (map[k] === undefined) map[k] = v;
       else if (k === 'set-cookie') map[k] = Array.isArray(map[k]) ? map[k].concat([v]) : [map[k], v];
@@ -723,6 +923,7 @@ export class Http2Decoder {
     const isTrailers = Object.keys(part.headers).length > 0 && !Object.keys(map).some(k => k.charAt(0) === ':');
     if (isTrailers) Object.assign(part.headers, map); else part.headers = map;
     part.hpackPartial = part.hpackPartial || d.hpack.lastIncomplete;
+    part.hpackDesynced = part.hpackDesynced || d.hpack.desynced || d.hpack.limitUncertain;
 
     // RFC 8441: only Extended CONNECT streams may carry WebSocket frames.
     // SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8) must have been advertised by the
@@ -755,10 +956,13 @@ export class Http2Decoder {
     const detail = direction === 'write'
       ? ((part.headers[':method'] || '') + ' ' + (part.headers[':path'] || '')).trim()
       : (part.headers[':status'] ? 'status=' + part.headers[':status'] : '');
+    const hpackPartial = d.hpack.lastIncomplete || d.hpack.desynced || d.hpack.limitUncertain;
     const fields = Object.keys(map).sort().map(k => k + ': ' + map[k]).join('\n');
-    this.emit(c, 'HTTP/2 ' + kind + ' ' + label + ' stream=' + id + ' ' + detail + (d.hpack.lastIncomplete ? ' hpack=partial' : ''),
-      'fd=' + c.fd + ' host=' + (c.host || part.headers[':authority'] || part.headers.host || '') + '\n' + fields +
-      (d.hpack.lastIncomplete ? '\nHPACK is partial: the monitor missed prior dynamic-table updates; unknown indexed fields were omitted, not guessed.' : ''));
+    const hpackNote = d.hpack.lastIncomplete
+      ? '\nHPACK is partial: unknown indexed fields were omitted, not guessed.'
+      : (hpackPartial ? '\nHPACK compression context is not synchronized; this block contains only fields that could be decoded independently.' : '');
+    this.emit(c, 'HTTP/2 ' + kind + ' ' + label + ' stream=' + id + ' ' + detail + (hpackPartial ? ' hpack=partial' : ''),
+      'fd=' + c.fd + ' host=' + (c.host || part.headers[':authority'] || part.headers.host || '') + '\n' + fields + hpackNote);
     if (pending.endStream) this.finish(c, direction, s);
   }
   data(c, direction, d, stream, flags, p) {
@@ -782,10 +986,37 @@ export class Http2Decoder {
       }
     }
   }
+  decodePartBody(part) {
+    const codings = String(part.headers['content-encoding'] || 'identity').toLowerCase()
+      .split(',').map(value => value.trim()).filter(value => value && value !== 'identity');
+    if (!codings.length) return null;
+    if (part.bodyTruncated) return { status: 'truncated', message: 'captured body is incomplete' };
+    let decoded = part.body;
+    for (let i = codings.length - 1; i >= 0; i--) {
+      const coding = codings[i];
+      if (coding !== 'gzip' && coding !== 'x-gzip') {
+        return { status: 'unsupported', message: 'unsupported content-coding ' + coding };
+      }
+      if (!this.decompressBody) return { status: 'unavailable', message: 'no decompressor configured' };
+      try {
+        decoded = this.decompressBody(decoded, 'gzip', MAX_DECOMPRESSED_BODY_BYTES);
+        if (!(decoded instanceof Uint8Array)) throw new Error('decompressor did not return Uint8Array');
+        if (decoded.length > MAX_DECOMPRESSED_BODY_BYTES) throw new Error('decoded body exceeds ' + MAX_DECOMPRESSED_BODY_BYTES + ' byte limit');
+      } catch (e) {
+        return { status: 'failed', message: String(e && e.message || e).slice(0, 240) };
+      }
+    }
+    return { status: 'decoded', bytes: decoded };
+  }
   finish(c, direction, s) {
     const part = s[direction];
     if (part.ended) return;
     part.ended = true;
+    // Keep only the bounded rendered preview on the stream. Retaining every
+    // decompressed Uint8Array until the opposite direction completes would
+    // multiply the per-body 256 KiB cap by all live streams/connections.
+    const decodedBody = this.decodePartBody(part);
+    part.bodyPreviewText = bodyPreview(part.body, part.headers, decodedBody, part.bodyTruncated);
     const kind = direction === 'write' ? 'REQUEST' : 'RESPONSE';
     const status = part.headers[':status'] ? ' status=' + part.headers[':status'] : '';
     const method = part.headers[':method'] ? ' method=' + part.headers[':method'] : '';
@@ -795,8 +1026,12 @@ export class Http2Decoder {
     const expectedLength = Number(part.headers['content-length']);
     const lengthNote = Number.isSafeInteger(expectedLength) && expectedLength >= 0 && !part.bodyTruncated && expectedLength !== part.body.length
       ? '\nContent-Length mismatch: header=' + expectedLength + ' captured=' + part.body.length : '';
+    const hpackNote = part.hpackPartial
+      ? '\nHPACK headers are partial: unknown indexed fields were omitted, not guessed.'
+      : (part.hpackDesynced ? '\nHPACK compression context is not synchronized; this header block may omit fields that depend on earlier dynamic-table state.' : '');
     const preview = 'fd=' + c.fd + ' host=' + host + '\n' + safeJson(part.headers) + '\n' +
-      bodyPreview(part.body, part.headers) + (part.bodyTruncated ? '\nBody capture truncated at ' + MAX_BODY_BYTES + ' bytes.' : '') + lengthNote;
+      part.bodyPreviewText + hpackNote +
+      (part.bodyTruncated ? '\nBody capture truncated at ' + MAX_BODY_BYTES + ' bytes.' : '') + lengthNote;
     const requestMethod = s.write.headers[':method'] || part.headers[':method'] || '?';
     const requestPath = s.write.headers[':path'] || part.headers[':path'] || '?';
     const networkDirection = direction === 'write' ? 'send' : 'receive';
@@ -815,13 +1050,28 @@ export class Http2Decoder {
       const path = req.headers[':path'] || '?';
       const status = res.headers[':status'] || '?';
       const exchangePreview = 'fd=' + c.fd + ' host=' + (req.headers[':authority'] || res.headers[':authority'] || c.host || '') +
-        '\nREQUEST ' + safeJson(req.headers) + '\n' + bodyPreview(req.body, req.headers) +
-        (req.hpackPartial ? '\nRequest HPACK headers are partial.' : '') +
-        '\nRESPONSE ' + safeJson(res.headers) + '\n' + bodyPreview(res.body, res.headers) +
-        (res.hpackPartial ? '\nResponse HPACK headers are partial.' : '');
+        '\nREQUEST ' + safeJson(req.headers) + '\n' + req.bodyPreviewText +
+        (req.hpackPartial ? '\nRequest HPACK headers are partial.' : (req.hpackDesynced ? '\nRequest HPACK context is not synchronized.' : '')) +
+        '\nRESPONSE ' + safeJson(res.headers) + '\n' + res.bodyPreviewText +
+        (res.hpackPartial ? '\nResponse HPACK headers are partial.' : (res.hpackDesynced ? '\nResponse HPACK context is not synchronized.' : ''));
       this.emit(c, 'HTTP/2 EXCHANGE stream=' + s.id + ' ' + method + ' ' + path + ' -> ' + status,
         exchangePreview);
       c.streams.delete(s.id);
+    }
+  }
+  invalidateAll(reason = 'protocol capture gap') {
+    for (const c of this.connections.values()) {
+      this.closeTunnels(c);
+      c.streams.clear();
+      c.pendingSettings = { write: [], read: [] };
+      c.settingsSequenceKnown = false;
+      c.settings = { write: {}, read: {} };
+      for (const direction of ['write', 'read']) {
+        c.dirs[direction] = directionAfterCaptureGap(c.dirs[direction]);
+        c.dirs[direction].maxFrameSize = MAX_FRAME_BYTES;
+        c.dirs[direction].hpack.markUnknownSettings();
+      }
+      this.emit(c, 'HTTP/2 state invalidated fd=' + c.fd, reason + '; framing, SETTINGS history, stream correlation and HPACK synchronization were invalidated.');
     }
   }
   reset() { this.connections.clear(); this.eventCount = 0; }
