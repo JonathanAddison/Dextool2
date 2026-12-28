@@ -767,7 +767,28 @@ test('features: Conscrypt Java and native TLS boundaries deduplicate by thread a
   assert.ok(host.attached.every(x => x.detached));
 });
 
-test('features: TLS capture is capped at 4 KiB and rate-limited to 96 events per second', () => {
+test('features: TLS events feed the incremental HTTP/2 decoder through the existing Monitor event path', async () => {
+  world();
+  host.memory = Buffer.alloc(0x6000);
+  host.memory.set(Buffer.from('00001601050000004d82048a62bb0f29a82b0848d28fc987c8c7c6c5c4c1c0', 'hex'), 0x1000);
+  const symbols = { SSL_write: new Ptr(0x7130, 'SSL_write') };
+  host.modules.push({ name: 'libssl.so', base: new Ptr(0x6130),
+    findExportByName: n => symbols[n] || null, enumerateSymbols: () => [] });
+  features.monitor(true);
+  const write = host.attached.find(x => x.addr.name === 'SSL_write');
+  assert.ok(write);
+  const ctx = {};
+  write.cb.onEnter.call(ctx, [new Ptr(0x777), new Ptr(BASE + 0x1000), new Ptr(31)]);
+  write.cb.onLeave.call(ctx, new Ptr(31));
+  await flush(30);
+  const logs = sentOf('log').filter(x => x.ch === 'monitor');
+  assert.ok(logs.some(x => /TLS write SSL_write/.test(x.text)));
+  assert.ok(logs.some(x => /HTTP\/2 REQUEST HEADERS stream=77 GET \/profile\/stats hpack=partial/.test(x.text)));
+  features.monitor(false);
+  assert.ok(host.attached.every(x => x.detached));
+});
+
+test('features: TLS capture is capped at 64 KiB, hex preview at 4 KiB, and rate-limited to 96 events per second', () => {
   world();
   host.memory = Buffer.alloc(0x6000, 0x41);
   const symbols = { SSL_write: new Ptr(0x7131, 'SSL_write') };
@@ -783,8 +804,8 @@ test('features: TLS capture is capped at 4 KiB and rate-limited to 96 events per
   }
   const events = sentOf('log').filter(x => x.ch === 'monitor' && /^TLS write/.test(x.text));
   assert.equal(events.length, 96);
-  assert.match(events[0].text, /len=8192 captured=4096/);
-  assert.match(events[0].preview, /captured=4096\/8192 \(truncated\)/);
+  assert.match(events[0].text, /len=8192 captured=8192/);
+  assert.match(events[0].preview, /captured=8192\/8192 displayed=4096 \(hex preview capped\)/);
   assert.match(events[0].preview, /0000  41 41 41 41/);
   features.monitor(false);
   assert.ok(host.attached.every(x => x.detached));

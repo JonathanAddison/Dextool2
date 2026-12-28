@@ -647,7 +647,7 @@ void tabMonitor() {
   if (ImGui::Button("Clear")) G.monitorLog.clear();
   ImGui::SameLine();
   ImGui::TextDisabled("%s", G.monitorOn ? "monitoring" : "stopped");
-  ImGui::TextDisabled("TLS API-boundary payloads: OpenSSL/BoringSSL, wolfSSL, GnuTLS, mbedTLS and Conscrypt. Tap an event for hex + ASCII. Coverage depends on exported/native entry points.");
+  ImGui::TextDisabled("TLS plaintext capture plus incremental HTTP/2/HPACK decoding. Tap TLS events for hex + ASCII and HTTP/2 events for decoded headers / stream details. GZIP/Brotli bodies are identified but not decompressed by the agent.");
   drawLog("##ml", G.monitorLog, LogKind::Monitor, H(16));
 }
 

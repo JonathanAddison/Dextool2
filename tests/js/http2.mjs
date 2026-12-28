@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { Http2Decoder, __http2Internals } from '../../agent/http2-monitor.js';
+
+const fromHex = value => new Uint8Array(value.match(/[0-9a-f]{2}/gi).map(x => parseInt(x, 16)));
+const makeFrame = (type, flags, stream, payload = new Uint8Array(0)) => {
+  const n = payload.length;
+  const header = new Uint8Array([n >>> 16, (n >>> 8) & 255, n & 255, type, flags,
+    (stream >>> 24) & 127, (stream >>> 16) & 255, (stream >>> 8) & 255, stream & 255]);
+  const out = new Uint8Array(header.length + n); out.set(header); out.set(payload, 9); return out;
+};
+
+// RFC 7541 Appendix B Huffman example: "www.example.com".
+assert.equal(String.fromCharCode(...__http2Internals.decodeHuffman(fromHex('f1e3c2e5f23a6ba0ab90f4ff'))), 'www.example.com');
+
+// Dynamic table insertion and subsequent indexed lookup (index 62).
+const hpack = new __http2Internals.HpackDecoder();
+const inserted = fromHex('4006782d7465737403616263'); // literal with incremental indexing: x-test=abc
+assert.deepEqual(hpack.decode(inserted), [['x-test', 'abc']]);
+assert.deepEqual(hpack.decode(fromHex('be')), [['x-test', 'abc']]);
+
+// A missed dynamic-table history is reported as partial until a size-zero update resets it.
+const lateAttach = new __http2Internals.HpackDecoder();
+assert.deepEqual(lateAttach.decode(fromHex('be')), []);
+assert.equal(lateAttach.lastIncomplete, true);
+assert.equal(lateAttach.desynced, true);
+assert.deepEqual(lateAttach.decode(fromHex('20')), []);
+assert.equal(lateAttach.desynced, false);
+assert.deepEqual(lateAttach.decode(fromHex('3fe11f')), []); // restore the peer's table limit to 4096
+assert.deepEqual(lateAttach.decode(inserted), [['x-test', 'abc']]);
+assert.deepEqual(lateAttach.decode(fromHex('be')), [['x-test', 'abc']]);
+
+const events = [];
+const decoder = new Http2Decoder(e => events.push(e));
+const client = fromHex(
+  '505249202a20485454502f322e300d0a0d0a534d0d0a0d0a' +
+  '000000040000000000' +
+  '0000260105000000018287418b1d665cbe474d7415749509448863b858aec3ca6a0b538b1d75d0620d263d4c7441ea'
+);
+const server = fromHex(
+  '000000040000000000' +
+  '000016010400000001885f8b1d75d0620d263d4c7441ea5886a8eb2127b0bf' +
+  '00000b0001000000017b226f6b223a747275657d'
+);
+const meta = (direction, bytes) => ({ sslKey: '0x1234', fd: 42, host: 'api.example.test', direction, bytes, totalLength: bytes.length });
+
+// Split the client preface, SETTINGS, HPACK block and frame headers across arbitrary TLS reads.
+for (let i = 0; i < client.length; i += 7) decoder.feed(meta('write', client.slice(i, i + 7)));
+for (let i = 0; i < server.length; i += 5) decoder.feed(meta('read', server.slice(i, i + 5)));
+
+const text = events.map(e => e.text + '\n' + e.preview).join('\n');
+assert.match(text, /HTTP\/2 REQUEST HEADERS stream=1 GET \/v1\/profile/);
+assert.match(text, /:authority: api\.example\.test/);
+assert.match(text, /HTTP\/2 RESPONSE HEADERS stream=1 status=200/);
+assert.match(text, /HTTP\/2 REQUEST END_STREAM stream=1/);
+assert.match(text, /HTTP\/2 RESPONSE END_STREAM stream=1 status=200/);
+assert.match(text, /HTTP\/2 EXCHANGE stream=1 GET \/v1\/profile -> 200/);
+assert.match(text, /"ok": true/);
+
+// HEADERS blocks may span CONTINUATION frames; decode only after END_HEADERS.
+const continuationEvents = [];
+const continuationDecoder = new Http2Decoder(e => continuationEvents.push(e));
+const preface = fromHex('505249202a20485454502f322e300d0a0d0a534d0d0a0d0a');
+const settings = makeFrame(4, 0, 0);
+const requestBlock = fromHex('8287418b1d665cbe474d7415749509448863b858aec3ca6a0b538b1d75d0620d263d4c7441ea');
+const first = makeFrame(1, 0, 3, requestBlock.slice(0, 11));
+const continuation = makeFrame(9, 4, 3, requestBlock.slice(11));
+const split = new Uint8Array(preface.length + settings.length + first.length + continuation.length);
+let cursor = 0;
+for (const part of [preface, settings, first, continuation]) { split.set(part, cursor); cursor += part.length; }
+continuationDecoder.feed(meta('write', split));
+assert.ok(continuationEvents.some(e => /HTTP\/2 REQUEST HEADERS stream=3 GET \/v1\/profile/.test(e.text)));
+
+// Regression fixtures from the supplied Dextool2 capture (stream 77, api.speh.ir).
+const captureEvents = [];
+const captureDecoder = new Http2Decoder(e => captureEvents.push(e));
+const requestFrame = fromHex('00001601050000004d82048a62bb0f29a82b0848d28fc987c8c7c6c5c4c1c0');
+captureDecoder.feed({ ...meta('write', requestFrame), sslKey: '0xc84d20c0', fd: 49, host: 'api.speh.ir' });
+const responseHeaders = fromHex(`
+  88 61 96 dd 6d 5f 4a 09 d5 2f 94 8a 08 02 71 41 06 e0 45 71 b1 29 8b
+  46 ff 5f 8b 1d 75 d0 62 0d 26 3d 4c 74 41 ea 7b
+  8b 84 84 2d 69 5b 05 44 3c 86 aa 6f 00 93 19 08
+  54 21 62 1e a4 d8 7a 16 1d 14 1f c2 c7 b0 d3 1a
+  af 01 2a 00 94 19 08 54 21 62 1e a4 d8 7a 16 1d
+  14 1f c2 d3 94 72 16 c4 7f a8 bc 7a 92 5a 92 b6
+  ff 55 97 e9 48 6d 4c e7 b0 de c6 93 1e af a5 3b
+  8e c3 0e a4 fd 28 3a eb ee 5b 10 63 d5 f4 a5 03
+  aa 6f 00 8c f2 b7 94 21 6a ec 3a 4a 44 98 f5 7f
+  8a 0f da 94 9e 42 c1 1d 07 27 5f 00 85 41 6c ee
+  5b 3f 88 86 ce e3 aa f5 07 b6 4f 00 8a 41 6c ee
+  5b 16 49 a9 35 53 7f 8a 49 d2 3a 3e e4 b6 c8 02
+  fb df 00 85 f2 b1 06 49 cb 06 42 59 50 41 53 53
+  00 89 f2 b5 85 ed 69 50 95 8d 27 97 71 a0 46 d9
+  25 71 c0 c8 46 8a 37 de 6c 92 10 85 6a 52 15 f7
+  19 8c 7f 00 84 f2 b2 0d 27 83 13 4e 03 00 8b 21
+  ea 49 6a 4a c5 a8 87 90 d5 4d 83 9b d9 ab
+`);
+const responseFrame = new Uint8Array(9 + responseHeaders.length);
+responseFrame.set([0, 1, 0x15, 1, 4, 0, 0, 0, 0x4d]); responseFrame.set(responseHeaders, 9);
+captureDecoder.feed({ ...meta('read', responseFrame), sslKey: '0xc84d20c0', fd: 49, host: 'api.speh.ir' });
+const gzipData = makeFrame(0, 1, 77, fromHex('1f8b08'));
+captureDecoder.feed({ ...meta('read', gzipData), sslKey: '0xc84d20c0', fd: 49, host: 'api.speh.ir' });
+const captureText = captureEvents.map(e => e.text + '\n' + e.preview).join('\n');
+assert.match(captureText, /GET \/profile\/stats/);
+assert.match(captureText, /:status: 200/);
+assert.match(captureText, /x-cache: BYPASS/);
+assert.match(captureText, /content-encoding: gzip/);
+assert.match(captureText, /content-encoding=gzip; decompression is not performed/);
+assert.match(captureText, /hpack=partial/); // request dynamic table was populated before capture began
+
+// Truncated TLS snapshots must invalidate framing/HPACK state, never decode across a gap.
+const before = events.length;
+decoder.feed({ ...meta('write', fromHex('000000040000000000')), totalLength: 99 });
+assert.ok(events.slice(before).some(e => /capture gap/.test(e.text)));
+
+decoder.reset();
+assert.equal(decoder.connections.size, 0);
+process.stdout.write('HTTP/2 decoder: 19 assertions passed\n');

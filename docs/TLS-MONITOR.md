@@ -66,8 +66,10 @@ connections or stacks that do not expose `SSL_get_servername`).
 
 The current source defaults are intentionally bounded:
 
-* At most 4,096 payload bytes are copied per event. Events display `captured=N/len` and mark
-  truncated payloads; the monitor never allocates the caller's full requested length.
+* At most 65,536 payload bytes are copied per event for protocol reassembly. The UI hex/ASCII preview
+  is capped at 4,096 bytes; event metadata reports the full captured count separately from the displayed
+  preview. Larger TLS transfers are marked capture-truncated and invalidate HTTP/2 state rather than
+  being parsed as complete frames. The monitor never allocates the caller's full requested length.
 * At most 96 TLS events are forwarded per second. A dropped-event summary is emitted when the
   next second begins.
 * At most seven native stack frames are attached, sampled per thread every 2.5 seconds.
@@ -91,8 +93,12 @@ bash tests/native/run.sh
 ```
 
 The JavaScript scenario tests mock Frida's runtime and Java bridge; they validate argument layouts,
-hex/ASCII formatting and truncation, per-second event throttling, `_ex` byte counts, nested wrapper de-duplication, TLS error/EOF reporting, late module discovery, and listener cleanup. They do not replace testing against the target device's ART,
-actual OpenSSL/BoringSSL/wolfSSL/GnuTLS/mbedTLS/Conscrypt build, ABI, or TLS workload.
+hex/ASCII formatting and truncation, per-second event throttling, `_ex` byte counts, nested wrapper
+de-duplication, TLS error/EOF reporting, late module discovery and listener cleanup. The separate
+HTTP/2 fixtures validate RFC Huffman decoding, HPACK dynamic indexing, fragmented TLS/frame input,
+CONTINUATION assembly, stream/request/response parsing, the supplied stream-77 capture and reset on
+truncated input. These tests do not replace testing against the target device's ART, actual TLS
+library build, ABI, or workload.
 
 For a real capture, start Monitor before generating the target app's traffic. Tap an event to inspect
 its payload. Interpret `captured < len` as a deliberately truncated capture or an unreadable portion,
@@ -112,13 +118,47 @@ non-printable/non-ASCII metadata, and validates each field according to its
 expected grammar. If any check fails, the metadata field is omitted rather than
 reported with guessed or concatenated content.
 
-## Capture interpretation: HTTP/2 and WebSocket
+## HTTP/2 and HPACK decoding
 
-TLS API hooks expose application bytes at the TLS boundary, but those bytes may
-still contain higher-level framing. WebSocket client frames are masked and need
-unmasking before the Socket.IO/Engine.IO packet can be interpreted. HTTP/2
-payloads begin with 9-byte frame headers; HEADERS field blocks require HPACK
-state to decode correctly. DATA payloads may be content-encoded (for example,
-GZIP). Raw TLS capture and protocol decoding are therefore separate layers.
-The current TLS monitor records the exact bounded bytes and metadata; it does
-not claim that every WebSocket, HPACK, or compressed body has been decoded.
+`agent/http2-monitor.js` consumes the bounded plaintext snapshots asynchronously from the TLS
+monitor. It does not change TLS buffers or return values and does not send raw payloads through a
+second transport. Decoded events use the existing Monitor log and detail view.
+
+The decoder supports incremental TLS chunks (a TLS read/write is not assumed to equal an HTTP/2
+frame), the 9-byte frame header, DATA, HEADERS, PRIORITY, RST_STREAM, SETTINGS, PUSH_PROMISE,
+PING, GOAWAY, WINDOW_UPDATE and CONTINUATION. HEADERS/PUSH_PROMISE continuation blocks are
+reassembled before HPACK decoding. HPACK includes the RFC static table, per-direction dynamic
+tables, indexed/literal representations, table-size updates and the complete RFC Huffman code
+alphabet. Dynamic tables are separate for each direction; peer SETTINGS are applied to the
+opposite-direction decoder. Request and response streams are correlated by stream ID. If the
+monitor starts after a peer has populated its HPACK dynamic table, static and literal fields are
+salvaged while unknown dynamic references are omitted; the event is marked `hpack=partial`. A zero
+header-table-size update can re-establish a known empty table. The decoder never substitutes guessed
+header names or values.
+
+DATA payloads are reassembled per stream and direction up to the configured body cap. Text and
+JSON bodies are previewed; `content-encoding: gzip` and `br` are identified but are not decompressed
+in the Frida agent. Binary bodies get a bounded hex preview. HEADERS, trailers, stream resets,
+connection shutdown, SETTINGS and framing/HPACK errors are surfaced as Monitor events.
+
+Safety bounds are deliberate: 16 live connections, 32 streams per connection, 256 KiB maximum
+frame (plus one 64 KiB TLS chunk, approximately 320 KiB total incremental buffer), 64 KiB HPACK header block/list,
+64 KiB body capture per stream direction, and 96
+protocol events per second. A truncated TLS snapshot, dropped TLS event, queue overflow or framing
+buffer overflow invalidates the affected decoder state; it is reset rather than continuing with a
+corrupted HPACK table and emitting misleading headers. State expires after 120 seconds of inactivity.
+
+The decoder can synchronize from the HTTP/2 connection preface or from a plausible frame boundary
+when capture starts mid-connection. Mid-connection HPACK decoding may be partial if earlier dynamic
+table updates were missed; static and literal fields remain available when independently decodable. It does not decode HTTP/3/QUIC, WebSocket, Brotli/GZIP payload contents,
+application-level encryption, or arbitrary proprietary framing. It also cannot recover bytes that
+were not captured because the TLS monitor was started late or a capture limit was reached.
+
+## Capture interpretation: WebSocket and other protocols
+
+TLS API hooks expose application bytes at the TLS boundary, but those bytes may still contain
+higher-level framing. WebSocket client frames are masked and need unmasking before the
+Socket.IO/Engine.IO packet can be interpreted. HTTP/2 payloads are now decoded by the incremental
+HTTP/2/HPACK layer described above. DATA payloads may still be content-encoded (for example, GZIP)
+or serialized in a binary application format. Raw TLS capture and protocol decoding remain
+separate layers; successful TLS capture does not imply every application protocol is decoded.

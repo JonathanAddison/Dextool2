@@ -4,8 +4,10 @@
 // values or buffers and never calls Java from a native interceptor callback.
 import Java from 'frida-java-bridge';
 import { diag } from './util.js';
+import { Http2Decoder } from './http2-monitor.js';
 
-const MAX_CAPTURE_BYTES = 4096;
+const MAX_CAPTURE_BYTES = 64 * 1024;
+const MAX_DISPLAY_BYTES = 4096;
 const MAX_EVENTS_PER_SECOND = 96;
 const MAX_TRACE_INTERVAL_MS = 2500;
 const MODULE_POLL_MS = 1000;
@@ -66,7 +68,7 @@ function unsignedBounded(v, max = 0x7fffffff) {
 }
 
 // size_t is pointer-sized in the native ABI. Keep the cap below 2 GiB because
-// the monitor never allocates the requested size (it snapshots at most 4 KiB).
+// the monitor never allocates the requested size (it snapshots at most 64 KiB).
 function sizeTArg(v) { return unsignedBounded(v); }
 
 function signedInt(v) {
@@ -187,15 +189,16 @@ function copyBytes(p, length) {
 
 function formatPayload(bytes, totalLength) {
   const rows = [];
+  const shown = bytes.subarray(0, MAX_DISPLAY_BYTES);
   let printable = 0;
   let hasNul = false;
-  for (let i = 0; i < bytes.length; i++) {
-    const c = bytes[i];
+  for (let i = 0; i < shown.length; i++) {
+    const c = shown[i];
     if (c === 0) hasNul = true;
     if ((c >= 32 && c <= 126) || c === 9 || c === 10 || c === 13) printable++;
   }
-  for (let off = 0; off < bytes.length; off += 16) {
-    const part = bytes.subarray(off, Math.min(off + 16, bytes.length));
+  for (let off = 0; off < shown.length; off += 16) {
+    const part = shown.subarray(off, Math.min(off + 16, shown.length));
     const hex = [];
     let ascii = '';
     for (let i = 0; i < 16; i++) {
@@ -210,11 +213,13 @@ function formatPayload(bytes, totalLength) {
     }
     rows.push(off.toString(16).padStart(4, '0') + '  ' + hex.join(' ') + '  |' + ascii + '|');
   }
-  const textLike = bytes.length > 0 && !hasNul && printable / bytes.length >= 0.82;
+  const textLike = shown.length > 0 && !hasNul && printable / shown.length >= 0.82;
   const kind = bytes.length === 0 ? 'unavailable' : (textLike ? 'mostly-text' : 'binary');
   const truncated = totalLength > bytes.length;
   const head = 'payload=' + kind + ' captured=' + bytes.length + '/' + totalLength +
-    (truncated ? ' (truncated)' : '') + '\nHEX / ASCII (offsets are hexadecimal)';
+    (truncated ? ' (capture truncated)' : '') +
+    (bytes.length > shown.length ? ' displayed=' + shown.length + ' (hex preview capped)' : '') +
+    '\nHEX / ASCII (offsets are hexadecimal)';
   return head + (rows.length ? '\n' + rows.join('\n') : '\n<no readable bytes>');
 }
 
@@ -291,7 +296,13 @@ function allowEvent(st) {
     st.rateCount = 0;
     st.rateDropped = 0;
   }
-  if (st.rateCount >= MAX_EVENTS_PER_SECOND) { st.rateDropped++; return false; }
+  if (st.rateCount >= MAX_EVENTS_PER_SECOND) {
+    st.rateDropped++;
+    // Missing a TLS plaintext chunk invalidates incremental HTTP/2 framing/HPACK.
+    if (st.http2Decoder) st.http2Decoder.reset();
+    if (st.http2Queue) st.http2Queue.length = 0;
+    return false;
+  }
   st.rateCount++;
   return true;
 }
@@ -329,6 +340,43 @@ function makeEvent(st, info, reserved = false) {
       (info.error ? '\n' + info.error : '')
     : formatPayload(info.bytes, info.length);
   st.onEvent({ text: parts.join(' '), preview, stack: info.stack || [] });
+  // Decode protocol bytes asynchronously so HPACK/Huffman work does not extend
+  // the native TLS interceptor callback. Queue entries own bounded JS snapshots.
+  if (!info.failed && info.bytes && info.length > 0 && st.http2Decoder) {
+    if (st.http2Queue.length >= 128) {
+      st.http2Queue.length = 0;
+      st.http2Decoder.reset();
+      try {
+        st.onEvent({ text: 'HTTP/2 decoder queue overflow',
+          preview: 'Protocol decoding fell behind TLS capture. All HTTP/2 connection and HPACK state was reset to avoid emitting misleading headers.', stack: [] });
+      } catch (e) { /* instrumentation must not affect target */ }
+    }
+    st.http2Queue.push({
+      sslKey: info.sslKey,
+      fd: meta.fd,
+      host: meta.host,
+      direction: info.direction,
+      bytes: info.bytes.slice(),
+      totalLength: info.length
+    });
+    if (!st.http2Scheduled) {
+      st.http2Scheduled = true;
+      setImmediate(() => drainHttp2Queue(st));
+    }
+  }
+}
+
+function drainHttp2Queue(st) {
+  if (!st || !st.active) return;
+  let count = 0;
+  while (st.http2Queue.length && count < 16) {
+    const item = st.http2Queue.shift();
+    try { st.http2Decoder.feed(item); }
+    catch (e) { diag('HTTP/2 decoder callback failed: ' + str(e)); }
+    count++;
+  }
+  if (st.http2Queue.length) setImmediate(() => drainHttp2Queue(st));
+  else st.http2Scheduled = false;
 }
 
 function installClassicApi(st, mod, metaFns, symbol, direction, extended, transport = 'OpenSSL-compatible', lengthIsSizeT = false, returnIsSizeT = false, zeroReadEofLabel = '') {
@@ -840,8 +888,14 @@ export function startTlsMonitor(onEvent) {
     pollTimer: null,
     rateStart: now(),
     rateCount: 0,
-    rateDropped: 0
+    rateDropped: 0,
+    http2Decoder: null,
+    http2Queue: [],
+    http2Scheduled: false
   };
+  st.http2Decoder = new Http2Decoder(event => {
+    if (st.active) st.onEvent(event);
+  });
   state = st;
   // Install existing-module hooks before enabling asynchronous discovery.
   scanModules(st);
@@ -895,6 +949,9 @@ export function stopTlsMonitor() {
   const st = state;
   if (!st) return;
   st.active = false;
+  st.http2Queue.length = 0;
+  st.http2Scheduled = false;
+  if (st.http2Decoder) st.http2Decoder.reset();
   if (st.pollTimer !== null) { clearInterval(st.pollTimer); st.pollTimer = null; }
   if (st.observer !== null) {
     try { st.observer.detach(); } catch (e) { /* observer may already be detached */ }

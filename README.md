@@ -9,7 +9,7 @@ no frida-server, no gadget) and a floating toggle opens a menu on top of the run
 | **Patches / Hooks / Trackers** | Everything registered from the class windows, editable in place. |
 | **Dumper** | Scans process memory for DEX images and dumps them (also to Downloads). |
 | **Recorder** | Hooks the methods of loaded classes under a package prefix and logs calls; tap a line to open the class. |
-| **Monitor** | Bounded plaintext-at-TLS-API capture for OpenSSL/BoringSSL, wolfSSL, GnuTLS and mbedTLS; coalesced Conscrypt `NativeCrypto` Java/native boundaries; available connection metadata, error results, hex + ASCII payloads, and `URL.openConnection`. |
+| **Monitor** | Bounded plaintext-at-TLS-API capture for OpenSSL/BoringSSL, wolfSSL, GnuTLS and mbedTLS; coalesced Conscrypt `NativeCrypto` Java/native boundaries; hex + ASCII payloads; incremental HTTP/2/HPACK frame, header and stream decoding; and `URL.openConnection`. |
 | **Script** | Run Frida JS (`Java`, `Interceptor`, `Memory` ...) in the app. |
 | **Settings** | Font scale, opacity, theme, log cap, Downloads publishing, native crash reports, log export. |
 
@@ -26,6 +26,7 @@ agent/        Frida agent (ES modules, bundled with esbuild into one script embe
   reflect.js    class-loader aware class lookup, member tables, field access
   features.js   dex dumper, recorder, TLS/URL monitor, crash capture, Downloads publishing
   tls-monitor.js native TLS API hooks, module discovery, bounded payload capture and Conscrypt fallback
+  http2-monitor.js incremental HTTP/2 framing, HPACK/Huffman, per-direction connection and stream state
   overlay.js    SurfaceView host, touch + soft keyboard bridge
   util.js       message sanitising, handle table, main-thread dispatch, value coercion
 native/       CMake builds libtool.so: main (JNI_OnLoad + GumJS thread), renderer (EGL + ImGui thread),
@@ -80,7 +81,7 @@ public Downloads folder (`libtool_diag.log`, `libtool_crash_*.txt`, `libtool_cla
 ```bash
 npm ci
 npm run lint            # eslint (no-undef etc.) over agent/ and tests/js/
-npm test                # agent scenarios + 7 boot checks against a mocked Frida / Java bridge
+npm test                # agent scenarios + boot checks + HTTP/2/HPACK decoder fixtures
 python3 tests/tools/test_inject.py
 # native end-to-end UI test: needs deps/imgui (v1.90.9), deps/json/nlohmann/json.hpp, a JDK for jni.h
 bash tests/native/run.sh            # ASan + UBSan   (SAN=thread for ThreadSanitizer)
@@ -98,7 +99,7 @@ widgets through ImGui's test-engine hooks and checking the JSON that reaches the
   plus known Conscrypt `NativeCrypto` direct/heap/byte-array entry points. It cannot promise visibility
   into custom TLS implementations, hidden/stripped ABIs, QUIC/HTTP3, kernel traffic, or stacks that
   bypass these entry points. `URL.openConnection` is connection metadata, not HTTP payload capture.
-  See [docs/TLS-MONITOR.md](docs/TLS-MONITOR.md) for capture semantics, limits and interpretation.
+  HTTP/2/HPACK is decoded incrementally when its state is available; GZIP/Brotli bodies are identified but not decompressed. See [docs/TLS-MONITOR.md](docs/TLS-MONITOR.md) for capture semantics, limits and interpretation.
 * ImGui has no touch-drag scrolling: long lists scroll with their (enlarged) scrollbar.
 * Only Latin glyphs are loaded; other scripts in class names / strings show as `?`.
 * Field patch / watch work on static primitive and `String` fields only.
