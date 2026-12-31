@@ -235,3 +235,9 @@ promoted into application-traffic rows; `URL.openConnection` remains metadata on
 The Monitor UI includes protocol filters for HTTP/2, WebSocket, Engine.IO and Socket.IO, a
 case-insensitive search across event titles/details, captured-direction/protocol counters and an
 auto-scroll toggle. The optional raw-event view remains separate from decoded application events.
+
+## Unicode text rendering in the native monitor
+
+Network strings remain UTF-8 in the agent/JSON/native state path. The monitor UI uses a Dear ImGui font atlas, so a valid UTF-8 string can still render as missing-glyph dots when the atlas has no corresponding glyph. The Android renderer now builds Dear ImGui with `IMGUI_USE_WCHAR32` and merges installed script fonts (including Noto Naskh Arabic/Persian and common additional scripts) plus mathematical-symbol and monochrome-emoji fallbacks when those files exist under `/system/fonts`.
+
+This is glyph coverage, not complete complex-text layout. Dear ImGui 1.90.9 does not implement Unicode bidirectional layout or Arabic shaping; Arabic/Persian text may therefore have correct glyphs but still appear disconnected or in the wrong visual order. Also, Android's `NotoColorEmoji.ttf` uses CBDT/CBLC bitmap color glyphs; this build still uses the default stb_truetype rasterizer, so it deliberately does not load that color font. Monochrome emoji are shown only when an outline emoji font is installed and contains the code points. Full color emoji requires adding a FreeType bitmap-capable font loader and validating it on the target Android version.

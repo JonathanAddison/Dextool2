@@ -607,6 +607,7 @@ static void scenarioLifecycle() {
 }
 
 int main() {
+  static_assert(sizeof(ImWchar) >= 4, "native UI tests must compile with IMGUI_USE_WCHAR32");
   sh("rm -rf " + g_testDir + " && mkdir -p " + g_testDir);
   createContext(1.0f);                                       // as renderMain would; lets us enable the item hooks first
   g_igui->TestEngineHookItems = true;

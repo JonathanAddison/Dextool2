@@ -15,7 +15,7 @@ if [ -z "${JNI_FLAGS:-}" ]; then
 fi
 mkdir -p "$OUT"
 g++ -std=c++17 -g -O1 -pthread -fsanitize="$SAN" -fno-omit-frame-pointer -fno-sanitize-recover=undefined \
-  -DIMGUI_ENABLE_TEST_ENGINE -DIMGUI_IMPL_OPENGL_ES3 -Wall -Wextra \
+  -DIMGUI_ENABLE_TEST_ENGINE -DIMGUI_IMPL_OPENGL_ES3 -DIMGUI_USE_WCHAR32 -Wall -Wextra \
   -I"$ROOT/native" -I"$ROOT/tests/native/stubs" $JNI_FLAGS \
   -I"$IMGUI" -I"$IMGUI/backends" -I"$IMGUI/misc/cpp" -I"$DEPS/json" \
   "$ROOT/tests/native/e2e_ui.cpp" "$ROOT/native/ui.cpp" \

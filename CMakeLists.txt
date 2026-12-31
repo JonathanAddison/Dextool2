@@ -15,7 +15,7 @@ target_include_directories(tool PRIVATE
   native ${GUM_DIR} ${IMGUI_DIR} ${IMGUI_DIR}/backends
   ${IMGUI_DIR}/misc/cpp ${JSON_DIR} ${GEN_DIR})
 
-target_compile_definitions(tool PRIVATE IMGUI_IMPL_OPENGL_ES3)
+target_compile_definitions(tool PRIVATE IMGUI_IMPL_OPENGL_ES3 IMGUI_USE_WCHAR32)
 # -Wall -Wextra is diagnostic only (no -Werror): a warning in a vendored dependency
 # (ImGui, the Frida devkit header) must never fail CI, only our own four files should
 # ever need to be kept warning-clean.
