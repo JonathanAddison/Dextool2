@@ -493,13 +493,44 @@ static void scenarioLogsAndTabs() {
   tap("Close"); settle();
 
   tap("Show raw TLS / protocol events"); settle();
+  // A raw TLS event must carry its own observed stack. The application origin is
+  // included here because the TLS hook's exact Runnable correlation produced it;
+  // the UI must serialize its DEX origin instead of relying on the previously opened
+  // decoded HTTP/2 detail (which would be stale context and could misattribute traffic).
   agentSays(json{{"t", "log"}, {"ch", "monitor"}, {"text", "TLS write fd=3 len=19"}, {"preview", "GET /index HTTP/1.1"},
-                 {"stack", {{{"c", "okhttp3.Call"}, {"s", "okhttp3.Call.execute(Call.java:1)"}}}}});
+                 {"stack", json::array({
+                   json{{"c", "com.android.org.conscrypt.NativeCrypto"}, {"m", "SSL_write"},
+                     {"s", "com.android.org.conscrypt.NativeCrypto.SSL_write"}, {"role", "boundary"},
+                     {"confidence", "high"}},
+                   json{{"c", "okhttp3.Call"}, {"m", "execute"}, {"s", "okhttp3.Call.execute(Call.java:1)"},
+                     {"role", "dependency"}, {"confidence", "high"}},
+                   json{{"c", "com.example.api.MessageSender"}, {"m", "sendMessage"},
+                     {"s", "com.example.api.MessageSender.sendMessage(MessageSender.kt:41)"},
+                     {"role", "application-origin"}, {"confidence", "high"}, {"primary", true},
+                     {"f", "MessageSender.kt"}, {"l", 41}, {"o", "/data/app/com.example/base.apk"},
+                     {"signature", "Lcom/example/api/MessageSender;,sendMessage,()V"},
+                     {"source", "executor-runnable-correlation"},
+                     {"reason", "Correlated to the exact Runnable by Java object identity."}}})}});
   tap("TLS write fd=3 len=19"); settle();
   clearSent(); tap("Copy text"); CHECK(waitSent("clip"));
   CHECK(jx::str(lastSent("clip"), "text").find("GET /index") != std::string::npos);
   CHECK(jx::str(lastSent("clip"), "text").find("com.example.api.MessageSender.sendMessage") != std::string::npos);
   CHECK(jx::str(lastSent("clip"), "text").find("base.apk") != std::string::npos);
+  CHECK(jx::str(lastSent("clip"), "text").find("executor-runnable-correlation") != std::string::npos);
+  tap("Close"); settle();
+
+  // A raw event without an application frame must not inherit the origin from the
+  // preceding detail. This guards against stale-detail/global-stack contamination.
+  agentSays(json{{"t", "log"}, {"ch", "monitor"}, {"text", "TLS read fd=4 len=7"},
+                 {"preview", "TLS payload unavailable"},
+                 {"stack", json::array({json{{"c", "okhttp3.Call"}, {"m", "execute"},
+                   {"s", "okhttp3.Call.execute(Call.java:1)"}, {"role", "dependency"}, {"confidence", "high"}}})}});
+  tap("TLS read fd=4 len=7"); settle();
+  clearSent(); tap("Copy text"); CHECK(waitSent("clip"));
+  const std::string rawWithoutApp = jx::str(lastSent("clip"), "text");
+  CHECK(rawWithoutApp.find("okhttp3.Call.execute") != std::string::npos);
+  CHECK(rawWithoutApp.find("com.example.api.MessageSender.sendMessage") == std::string::npos);
+  CHECK(rawWithoutApp.find("base.apk") == std::string::npos);
   tap("Close"); settle();
 
   tap("Script"); settle();
