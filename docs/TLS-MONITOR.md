@@ -241,3 +241,20 @@ auto-scroll toggle. The optional raw-event view remains separate from decoded ap
 Network strings remain UTF-8 in the agent/JSON/native state path. The monitor UI uses a Dear ImGui font atlas, so a valid UTF-8 string can still render as missing-glyph dots when the atlas has no corresponding glyph. The Android renderer now builds Dear ImGui with `IMGUI_USE_WCHAR32` and merges installed script fonts (including Noto Naskh Arabic/Persian and common additional scripts) plus mathematical-symbol and monochrome-emoji fallbacks when those files exist under `/system/fonts`.
 
 This is glyph coverage, not complete complex-text layout. Dear ImGui 1.90.9 does not implement Unicode bidirectional layout or Arabic shaping; Arabic/Persian text may therefore have correct glyphs but still appear disconnected or in the wrong visual order. Also, Android's `NotoColorEmoji.ttf` uses CBDT/CBLC bitmap color glyphs; this build still uses the default stb_truetype rasterizer, so it deliberately does not load that color font. Monochrome emoji are shown only when an outline emoji font is installed and contains the code points. Full color emoji requires adding a FreeType bitmap-capable font loader and validating it on the target Android version.
+
+## Unicode text rendering in Monitor
+
+Network rows, raw Monitor log rows, and the Details text/preview are rendered through
+`native/android_text.cpp` on the EGL render thread. Ordinary network UTF-8 is decoded
+strictly to UTF-16 and passed to `NewString` (not `NewStringUTF`, which expects
+Modified UTF-8). Android `TextPaint` + `StaticLayout` + `Canvas` perform glyph fallback,
+Arabic/Persian joining and paragraph BiDi; the bitmap is uploaded as an OpenGL ES texture.
+The source string remains unchanged for filtering and Copy text. Supplementary characters
+are preserved as UTF-16 surrogate pairs.
+
+The renderer uses bounded input and texture caches. Long detail strings are split only at
+UTF-8 boundaries, preferring line breaks, and their temporary textures are released after
+ImGui submits the frame. If Android text layout fails, the UI shows an ASCII diagnostic
+placeholder instead of silently drawing malformed Persian text; Copy text still uses the
+original UTF-8. This path must be validated on-device for the target Android build because
+host-side tests cannot execute Android framework text layout or the device's font fallback.

@@ -40,6 +40,14 @@ void ANativeWindow_release(ANativeWindow*) { g_released++; }
 void glViewport(int, int, int, int) {}
 void glClearColor(float, float, float, float) {}
 void glClear(unsigned) {}
+static GLuint g_fakeTexture = 1;
+void glGenTextures(GLsizei count, GLuint* out) { for (GLsizei i = 0; i < count; ++i) out[i] = g_fakeTexture++; }
+void glDeleteTextures(GLsizei, const GLuint*) {}
+void glBindTexture(GLenum, GLuint) {}
+void glTexParameteri(GLenum, GLenum, GLint) {}
+void glPixelStorei(GLenum, GLint) {}
+void glTexImage2D(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) {}
+GLenum glGetError(void) { return GL_NO_ERROR; }
 }
 
 bool ImGui_ImplOpenGL3_Init(const char*) { return true; }

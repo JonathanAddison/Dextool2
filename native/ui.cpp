@@ -1,5 +1,6 @@
 #include "state.h"
 #include "diag.h"
+#include "android_text.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
@@ -214,7 +215,18 @@ void drawLog(const char* id, const std::deque<LogEntry>& log, LogKind kind, floa
   while (clip.Step()) {
     for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
       ImGui::PushID(i);
-      if (ImGui::Selectable(log[i].text.c_str())) onLogClick(log[i], kind);
+      bool clicked = false;
+      const bool rendered = kind == LogKind::Monitor &&
+        android_text::selectable("##monitor-raw-row", log[i].text, ImGui::GetFontSize(),
+                                 ImGui::GetColorU32(ImGuiCol_Text), &clicked);
+      if (!rendered) {
+#if defined(__ANDROID__)
+        clicked = ImGui::Selectable("[Android text layout unavailable - open Details to copy the original UTF-8]");
+#else
+        clicked = ImGui::Selectable(log[i].text.c_str());
+#endif
+      }
+      if (clicked) onLogClick(log[i], kind);
       ImGui::PopID();
     }
   }
@@ -661,7 +673,17 @@ void drawMonitorItems(const std::vector<const LogEntry*>& items, float height) {
         ? ImVec4(0.20f, 0.88f, 0.42f, 1.0f)
         : ImVec4(1.0f, 0.30f, 0.30f, 1.0f);
       ImGui::PushStyleColor(ImGuiCol_Text, color);
-      if (ImGui::Selectable(e.text.c_str())) showDetail(e);
+      bool clicked = false;
+      const bool rendered = android_text::selectable("##monitor-row", e.text, ImGui::GetFontSize(),
+                                                       ImGui::GetColorU32(ImGuiCol_Text), &clicked);
+      if (!rendered) {
+#if defined(__ANDROID__)
+        clicked = ImGui::Selectable("[Android text layout unavailable - open Details to copy the original UTF-8]");
+#else
+        clicked = ImGui::Selectable(e.text.c_str());
+#endif
+      }
+      if (clicked) showDetail(e);
       ImGui::PopStyleColor();
       ImGui::PopID();
     }
@@ -1128,6 +1150,17 @@ void drawMenu(ImGuiIO& io) {
   g_selectClasses = false;
 }
 
+void drawNetworkText(const std::string& text) {
+  if (text.empty()) return;
+  if (!android_text::wrapped(text, ImGui::GetFontSize(), ImGui::GetColorU32(ImGuiCol_Text))) {
+#if defined(__ANDROID__)
+    ImGui::TextWrapped("[Android text layout failed; original UTF-8 remains available through Copy text]");
+#else
+    ImGui::TextWrapped("%s", text.c_str());
+#endif
+  }
+}
+
 void drawDetail(ImGuiIO& io) {
   if (!g_detailShow) return;
   const float d = g_density.load();
@@ -1150,11 +1183,11 @@ void drawDetail(ImGuiIO& io) {
       }
       ImGui::Separator();
       ImGui::TextDisabled("DECODED NETWORK DETAILS");
-      ImGui::TextWrapped("%s", g_detail.text.c_str());
-      if (!g_detail.preview.empty()) { ImGui::Separator(); ImGui::TextUnformatted(g_detail.preview.c_str()); }
+      drawNetworkText(g_detail.text);
+      if (!g_detail.preview.empty()) { ImGui::Separator(); drawNetworkText(g_detail.preview); }
     } else {
-      ImGui::TextWrapped("%s", g_detail.text.c_str());
-      if (!g_detail.preview.empty()) { ImGui::Separator(); ImGui::TextUnformatted(g_detail.preview.c_str()); }
+      drawNetworkText(g_detail.text);
+      if (!g_detail.preview.empty()) { ImGui::Separator(); drawNetworkText(g_detail.preview); }
       if (!g_detail.stack.empty()) {
         ImGui::Separator();
         ImGui::TextDisabled("caller stack (Java frames are clickable; native frames are informational)");

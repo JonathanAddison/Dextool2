@@ -1,5 +1,6 @@
 #include "state.h"
 #include "diag.h"
+#include "android_text.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_impl_opengl3.h>
@@ -299,6 +300,9 @@ void renderMain(ANativeWindow* win) {
     return;
   }
   diag::log("imgui gl init ok");
+  // Run Android's text shaping/BiDi/fallback renderer on this attached EGL thread.
+  // If Android APIs are unavailable, the UI shows an ASCII diagnostic instead of misrendering RTL text.
+  android_text::initialize();
   g_renderRunning.store(true);
 
   auto last = Clock::now();
@@ -333,6 +337,7 @@ void renderMain(ANativeWindow* win) {
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    android_text::afterRender();
     if (!eglSwapBuffers(egl.dpy, egl.surf)) {
       const EGLint err = eglGetError();
       if ((swapErrors++ % 120) == 0) diag::log("eglSwapBuffers failed err=0x%x", err);
@@ -346,6 +351,7 @@ void renderMain(ANativeWindow* win) {
     if (spent < minFrame) std::this_thread::sleep_for(minFrame - spent);
   }
   g_renderRunning.store(false);
+  android_text::shutdown();
   ImGui_ImplOpenGL3_Shutdown();
   eglTeardown(egl);
   ANativeWindow_release(win);

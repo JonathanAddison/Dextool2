@@ -106,3 +106,5 @@ widgets through ImGui's test-engine hooks and checking the JSON that reaches the
 * Only Latin glyphs are loaded; other scripts in class names / strings show as `?`.
 * Field patch / watch work on static primitive and `String` fields only.
 * The Recorder is capped (300 classes / 3000 methods) and refuses scopes shorter than 3 characters.
+
+Network Monitor renders UTF-8 text (including Persian/Arabic and emoji) through Android `StaticLayout` on the EGL thread; the original UTF-8 bytes remain the source for filtering and Copy text.
