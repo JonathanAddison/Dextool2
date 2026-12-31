@@ -401,6 +401,7 @@ function gunzipWithJava(bytes, maxOutputBytes) {
 function makeEvent(st, info, reserved = false) {
   if (!st.active || (!reserved && !allowEvent(st))) return;
   const meta = info.meta || { fd: -1, host: '', version: '', cipher: '' };
+  const capturedAt = now();
   const parts = [
     'TLS', info.direction,
     info.symbol,
@@ -409,7 +410,7 @@ function makeEvent(st, info, reserved = false) {
     'captured=' + info.bytes.length,
     'ssl=' + info.sslKey,
     'module=' + info.module,
-    'time_ms=' + now(),
+    'time_ms=' + capturedAt,
     'tid=' + (info.threadId === undefined ? -1 : info.threadId)
   ];
   if (meta.host) parts.push('sni=' + meta.host);
@@ -449,6 +450,7 @@ function makeEvent(st, info, reserved = false) {
       direction: info.direction,
       bytes: info.bytes.slice(),
       totalLength: info.length,
+      timeMs: capturedAt,
       stack
     });
     if (!st.http2Scheduled) {

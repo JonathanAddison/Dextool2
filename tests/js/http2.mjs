@@ -361,9 +361,9 @@ assert.equal(wsEvents.length, 3);
 assert.match(wsEvents[0].text, /WebSocket upgrade GET \/socket/);
 assert.match(wsEvents[1].text, /WebSocket upgrade response 101/);
 assert.equal(wsEvents[2].direction, 'receive');
-assert.match(wsEvents[2].text, /WebSocket TEXT/);
-assert.match(wsEvents[2].preview, /Text payload:\n2/);
-assert.match(wsEvents[2].preview, /Possible Engine.IO v4 ping/);
+assert.match(wsEvents[2].text, /Engine.IO PING/);
+assert.match(wsEvents[2].preview, /raw preview follows\.\n2/);
+assert.match(wsEvents[2].preview, /Engine.IO packet=ping/);
 assert.equal(wsEvents[2].stack[0].c, 'com.example.SocketApi');
 const payload = [0x68 ^ 1, 0x69 ^ 2]; // masked "hi"
 const clientFrame = new Uint8Array([0x81, 0x82, 1, 2, 3, 4, ...payload]);
@@ -391,6 +391,82 @@ assert.equal(handshakeEvents[0].direction, 'send');
 assert.match(handshakeEvents[1].text, /WebSocket upgrade response 101/);
 assert.equal(handshakeEvents[1].direction, 'receive');
 assert.equal(handshakeEvents[2].direction, 'send');
+// Midstream WebSocket recovery: an isolated Engine.IO heartbeat is not enough
+// to infer the protocol, but a valid RFC 6455 text frame containing a valid
+// Socket.IO EVENT is strong evidence even when the HTTP Upgrade was not captured.
+const inferredEvents = [];
+const inferredWs = new WebSocketDecoder(e => inferredEvents.push(e));
+const inferredMeta = (direction, bytes, timeMs = Date.now()) => ({ sslKey: 'midstream-ws', fd: 58,
+  host: 'wss.speh.ir', direction, bytes, totalLength: bytes.length, timeMs, stack: wsStack });
+const serverTextFrame = value => {
+  const payloadBytes = new TextEncoder().encode(value);
+  assert.ok(payloadBytes.length <= 0xffff);
+  if (payloadBytes.length <= 125) return new Uint8Array([0x81, payloadBytes.length, ...payloadBytes]);
+  return new Uint8Array([0x81, 0x7e, payloadBytes.length >>> 8, payloadBytes.length & 255, ...payloadBytes]);
+};
+const maskedTextFrame = (value, mask = [0x24, 0xaf, 0x98, 0xe8]) => {
+  const payloadBytes = new TextEncoder().encode(value);
+  assert.ok(payloadBytes.length < 126);
+  return new Uint8Array([0x81, 0x80 | payloadBytes.length, ...mask,
+    ...payloadBytes.map((byte, index) => byte ^ mask[index & 3])]);
+};
+// These are taken from the supplied capture: server text "2" and the client's
+// masked one-byte frame unmasking to "3". Neither is sufficient to infer WS.
+inferredWs.feed(inferredMeta('read', fromHex('810132')));
+inferredWs.feed(inferredMeta('write', fromHex('818124af98e817')));
+assert.equal(inferredEvents.length, 0);
+const longSocketEvent = '42/game,' + JSON.stringify(['update', { payload: 'x'.repeat(2500), state: { active: true } }]);
+const longSocketFrame = serverTextFrame(longSocketEvent);
+inferredWs.feed(inferredMeta('read', longSocketFrame.slice(0, 7)));
+assert.equal(inferredEvents.length, 0); // preserve a partial candidate frame
+inferredWs.feed(inferredMeta('read', longSocketFrame.slice(7)));
+assert.ok(inferredEvents.some(e => /WebSocket framing inferred mid-session/.test(e.text)));
+const inferredEvent = inferredEvents.find(e => e.protocol === 'Socket.IO' && /Socket.IO EVENT \/game/.test(e.text));
+assert.ok(inferredEvent);
+assert.match(inferredEvent.text, /update/);
+assert.match(inferredEvent.preview, /event=update/);
+assert.match(inferredEvent.preview, /handshake was not captured/);
+assert.equal(inferredEvent.direction, 'receive');
+assert.equal(inferredEvent.stack[0].c, 'com.example.SocketApi');
+
+// Decode client Socket.IO EVENT + server ACK correlation by namespace and id.
+inferredWs.feed(inferredMeta('write', maskedTextFrame('42/game,7["save",{"a":1}]'), 5000));
+const ack = '43/game,7[{"ok":true}]';
+inferredWs.feed(inferredMeta('read', new Uint8Array([0x81, ack.length, ...new TextEncoder().encode(ack)]), 5125));
+const ackEvent = inferredEvents.find(e => e.protocol === 'Socket.IO' && /Socket.IO ACK \/game/.test(e.text));
+assert.ok(ackEvent);
+assert.match(ackEvent.preview, /ACK matched event=save/);
+assert.match(ackEvent.preview, /ACK latency=125 ms/);
+
+// Engine.IO heartbeat pairing is directional and reports measured capture RTT.
+inferredWs.feed(inferredMeta('read', new Uint8Array([0x81, 6, ...new TextEncoder().encode('2probe')]), 8000));
+inferredWs.feed(inferredMeta('write', maskedTextFrame('3probe'), 8150));
+const pongEvent = inferredEvents.find(e => e.protocol === 'Engine.IO' && /Engine.IO PONG/.test(e.text));
+assert.ok(pongEvent);
+assert.match(pongEvent.preview, /heartbeat RTT=150 ms/);
+
+// Socket.IO binary event headers are correlated with following WS binary frames.
+const binaryHeader = '451-/game,["upload",{"_placeholder":true,"num":0}]';
+inferredWs.feed(inferredMeta('write', maskedTextFrame(binaryHeader)));
+const attachmentMask = [0x11, 0x22, 0x33, 0x44];
+const attachmentBytes = [0x01, 0x02, 0x03, 0x04];
+inferredWs.feed(inferredMeta('write', new Uint8Array([0x82, 0x84, ...attachmentMask,
+  ...attachmentBytes.map((byte, index) => byte ^ attachmentMask[index & 3])])));
+const attachmentEvent = inferredEvents.find(e => e.protocol === 'Socket.IO' && /BINARY ATTACHMENT 1\/1/.test(e.text));
+assert.ok(attachmentEvent);
+assert.match(attachmentEvent.preview, /event=upload/);
+assert.match(attachmentEvent.preview, /bytes=4/);
+inferredWs.reset();
+
+// A frame-shaped payload with an invalid Socket.IO event body does not enable
+// midstream WebSocket decoding.
+const invalidInferenceEvents = [];
+const invalidInferenceWs = new WebSocketDecoder(e => invalidInferenceEvents.push(e));
+const invalidCandidate = serverTextFrame('42/game,[not-json]');
+invalidInferenceWs.feed({ ...inferredMeta('read', invalidCandidate), sslKey: 'bad-midstream-ws' });
+assert.equal(invalidInferenceEvents.length, 0);
+invalidInferenceWs.reset();
+
 // Fragmented text is only surfaced after its final continuation frame.
 const fragmentedEvents = [];
 const fragmentedWs = new WebSocketDecoder(e => fragmentedEvents.push(e));

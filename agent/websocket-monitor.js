@@ -1,5 +1,6 @@
 // Incremental WebSocket frame decoder for plaintext observed at TLS boundaries.
-// This is a framing decoder, not a Socket.IO/Engine.IO implementation.
+// WebSocket framing plus bounded Engine.IO / Socket.IO default-parser decoding.
+import { SocketIoMonitor } from './socketio-monitor.js';
 const MAX_CONNECTIONS = 16;
 const MAX_BUFFER_BYTES = 128 * 1024;
 const MAX_FRAME_BYTES = 64 * 1024;
@@ -90,17 +91,54 @@ function utf8(bytes) {
   try { return decodeURIComponent(encoded); }
   catch (e) { return Array.from(bytes, b => String.fromCharCode(b)).join(''); }
 }
+function strictUtf8(bytes) {
+  let encoded = '';
+  for (let i = 0; i < bytes.length; i++) encoded += '%' + bytes[i].toString(16).padStart(2, '0');
+  try { return decodeURIComponent(encoded); } catch (e) { return null; }
+}
+function probeTextFrame(bytes, direction) {
+  if (bytes.length < 2) return { status: 'pending' };
+  const b0 = bytes[0], b1 = bytes[1];
+  const fin = (b0 & 0x80) !== 0, rsv = (b0 >>> 4) & 7, opcode = b0 & 0x0f;
+  const masked = (b1 & 0x80) !== 0;
+  if (!fin || rsv !== 0 || opcode !== 1 ||
+      (direction === 'write' && !masked) || (direction === 'read' && masked)) return { status: 'reject' };
+  let length = b1 & 0x7f, offset = 2;
+  if (length === 126) {
+    if (bytes.length < 4) return { status: 'pending' };
+    length = (bytes[2] << 8) | bytes[3]; offset = 4;
+    if (length < 126) return { status: 'reject' };
+  } else if (length === 127) {
+    if (bytes.length < 10) return { status: 'pending' };
+    if (bytes[2] & 0x80) return { status: 'reject' };
+    let n = 0n; for (let i = 0; i < 8; i++) n = (n << 8n) | BigInt(bytes[2 + i]);
+    if (n < 65536n || n > BigInt(MAX_FRAME_BYTES)) return { status: 'reject' };
+    length = Number(n); offset = 10;
+  }
+  if (length > MAX_FRAME_BYTES) return { status: 'reject' };
+  let mask = null;
+  if (masked) {
+    if (bytes.length < offset + 4) return { status: 'pending' };
+    mask = bytes.slice(offset, offset + 4); offset += 4;
+  }
+  if (bytes.length < offset + length) return { status: 'pending' };
+  const payload = bytes.slice(offset, offset + length);
+  if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+  const text = strictUtf8(payload);
+  if (text === null) return { status: 'reject' };
+  return { status: 'complete', consumed: offset + length, text };
+}
 function hex(bytes, max = 256) {
   const n = Math.min(bytes.length, max), out = [];
   for (let i = 0; i < n; i++) out.push(bytes[i].toString(16).padStart(2, '0'));
   return out.join(' ') + (bytes.length > n ? ' …' : '');
 }
 function emptyDirection() {
-  return { buffer: new Uint8Array(0), stack: [], fragmentedOpcode: -1, fragments: new Uint8Array(0), fragmentStack: [] };
+  return { buffer: new Uint8Array(0), stack: [], timeMs: 0, fragmentTimeMs: 0, fragmentedOpcode: -1, fragments: new Uint8Array(0), fragmentStack: [] };
 }
 function engineHint(text) {
-  if (text === '2') return 'Possible Engine.IO v4 ping (confirm with handshake and client pong "3").';
-  if (text === '3') return 'Possible Engine.IO v4 pong (confirm with handshake).';
+  if (text === '2') return 'Unclassified one-byte text packet; an Engine.IO ping cannot be confirmed without session context.';
+  if (text === '3') return 'Unclassified one-byte text packet; an Engine.IO pong cannot be confirmed without session context.';
   if (text.startsWith('0{')) return 'Possible Engine.IO OPEN packet; inspect the handshake to confirm.';
   if (text.startsWith('40')) return 'Possible Socket.IO namespace connect packet; protocol not yet confirmed.';
   if (text.startsWith('42')) return 'Possible Socket.IO event packet; protocol not yet confirmed.';
@@ -135,9 +173,10 @@ export class WebSocketDecoder {
         for (const [k, v] of this.connections) if (v.lastUsed < oldestTime) { oldest = k; oldestTime = v.lastUsed; }
         if (oldest !== null) this.connections.delete(oldest);
       }
-      c = { key, fd: meta.fd, host: meta.host || '', lastUsed: now,
-        // RFC 6455 framing is enabled only after both sides of an HTTP/1.1
-        // Upgrade have been observed on this TLS connection.
+      c = { key, fd: meta.fd, host: meta.host || '', lastUsed: now, socketIo: new SocketIoMonitor(),
+        inferred: false, handshakeObserved: meta.tunnel === 'h2',
+        // HTTP/1.1 requires a validated two-sided Upgrade; RFC 8441 streams are
+        // already gated by the HTTP/2 decoder; midstream recovery is signature-based.
         requestUpgrade: false, responseUpgrade: false, upgraded: meta.tunnel === 'h2',
         tunnel: meta.tunnel || '', stream: meta.stream,
         dirs: { write: emptyDirection(), read: emptyDirection() } };
@@ -152,6 +191,7 @@ export class WebSocketDecoder {
     if (!meta || (meta.direction !== 'read' && meta.direction !== 'write') || !(meta.bytes instanceof Uint8Array)) return;
     const c = this.connection(meta), d = c.dirs[meta.direction];
     d.stack = Array.isArray(meta.stack) ? meta.stack.slice(0, 16) : [];
+    d.timeMs = Number.isFinite(meta.timeMs) ? meta.timeMs : Date.now();
     if (meta.totalLength > meta.bytes.length) {
       c.dirs[meta.direction] = emptyDirection();
       return;
@@ -178,9 +218,10 @@ export class WebSocketDecoder {
     while (true) {
       if (!c.upgraded) {
         if (!isHandshakePrefix(d.buffer)) {
-          // TLS plaintext is not presumed to be WebSocket. In particular,
-          // HTTP/2 binary frame headers must never be fed to the RFC 6455 parser.
-          d.buffer = new Uint8Array(0);
+          // Midstream capture recovery is deliberately signature-gated. A frame
+          // must satisfy RFC 6455 direction/mask/length/UTF-8 checks and contain
+          // a parseable Socket.IO EVENT or a valid Engine.IO OPEN handshake.
+          if (this.tryInfer(c, direction)) continue;
           return;
         }
         const end = findHeaderEnd(d.buffer);
@@ -225,6 +266,7 @@ export class WebSocketDecoder {
         d.buffer = d.buffer.slice(end + 4);
         if (c.requestUpgrade && c.responseUpgrade) {
           c.upgraded = !c.unsupportedExtensions;
+          c.handshakeObserved = c.upgraded;
           if (c.unsupportedExtensions) {
             this.emit({ text: '[WebSocket] negotiated extensions are not decoded',
               preview: 'The server selected Sec-WebSocket-Extensions. Frame payloads are not decoded because extension semantics (for example permessage-deflate) are not implemented.',
@@ -283,8 +325,40 @@ export class WebSocketDecoder {
       let payload = d.buffer.slice(pos, pos + len);
       d.buffer = d.buffer.slice(pos + len);
       if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-      this.frame(c, d, direction, { fin, opcode, masked, payload });
+      this.frame(c, d, direction, { fin, opcode, masked, payload, timeMs: d.timeMs });
     }
+  }
+  tryInfer(c, direction) {
+    const d = c.dirs[direction];
+    let offset = 0;
+    while (offset < d.buffer.length) {
+      const probe = probeTextFrame(d.buffer.subarray(offset), direction);
+      if (probe.status === 'pending') {
+        if (offset > 0) d.buffer = d.buffer.slice(offset);
+        if (d.buffer.length > MAX_FRAME_BYTES + 14) d.buffer = new Uint8Array(0);
+        return false;
+      }
+      if (probe.status !== 'complete') {
+        d.buffer = new Uint8Array(0);
+        return false;
+      }
+      if (SocketIoMonitor.isStrongSignature(probe.text)) {
+        d.buffer = d.buffer.slice(offset);
+        c.inferred = true;
+        c.handshakeObserved = false;
+        c.upgraded = true;
+        this.emit({ network: true, direction: direction === 'write' ? 'send' : 'receive',
+          protocol: 'WebSocket', fd: c.fd,
+          text: '[DETECTED] WebSocket framing inferred mid-session' + (c.host ? '  [' + c.host + ']' : ''),
+          preview: 'HTTP Upgrade handshake was not observed in this capture. Inference evidence: valid RFC 6455 server/client masking and a structurally valid Engine.IO / Socket.IO signature. This is inferred protocol recognition, not handshake verification.' });
+        return true;
+      }
+      offset += probe.consumed;
+    }
+    // Complete but non-identifying frames (for example an isolated text "2")
+    // are discarded, not surfaced as WebSocket traffic and not used as evidence.
+    d.buffer = new Uint8Array(0);
+    return false;
   }
   publishHandshake(c, direction, header, stack) {
     const request = direction === 'write';
@@ -299,11 +373,11 @@ export class WebSocketDecoder {
       stack: (stack || []).slice(0, 16), fd: c.fd });
   }
   frame(c, d, direction, frame) {
-    const { fin, opcode, masked, payload } = frame;
+    const { fin, opcode, masked, payload, timeMs } = frame;
     if (opcode === 8 || opcode === 9 || opcode === 10) {
       if (opcode === 8 && payload.length === 1) return;
       const label = opcode === 8 ? 'CLOSE' : (opcode === 9 ? 'PING' : 'PONG');
-      this.publish(c, direction, label, payload, d.stack, { fin, masked, opcode });
+      this.publish(c, direction, label, payload, d.stack, { fin, masked, opcode, timeMs });
       return;
     }
     if (opcode === 0) {
@@ -314,7 +388,7 @@ export class WebSocketDecoder {
       d.fragments = concat(d.fragments, payload);
       if (fin) {
         this.publish(c, direction, d.fragmentedOpcode === 1 ? 'TEXT' : 'BINARY', d.fragments,
-          d.fragmentStack.length ? d.fragmentStack : d.stack, { fin: true, masked, opcode: d.fragmentedOpcode, fragmented: true });
+          d.fragmentStack.length ? d.fragmentStack : d.stack, { fin: true, masked, opcode: d.fragmentedOpcode, fragmented: true, timeMs: d.fragmentTimeMs });
         d.fragmentedOpcode = -1; d.fragments = new Uint8Array(0); d.fragmentStack = [];
       }
       return;
@@ -324,24 +398,35 @@ export class WebSocketDecoder {
       return; // a new data message cannot interrupt an unfinished fragmented message
     }
     if (!fin) {
-      d.fragmentedOpcode = opcode; d.fragments = payload.slice(); d.fragmentStack = d.stack.slice(0, 16); return;
+      d.fragmentedOpcode = opcode; d.fragments = payload.slice(); d.fragmentStack = d.stack.slice(0, 16); d.fragmentTimeMs = d.timeMs; return;
     }
-    this.publish(c, direction, opcode === 1 ? 'TEXT' : 'BINARY', payload, d.stack, { fin, masked, opcode });
+    this.publish(c, direction, opcode === 1 ? 'TEXT' : 'BINARY', payload, d.stack, { fin, masked, opcode, timeMs });
   }
   publish(c, direction, kind, payload, stack, meta) {
     const isText = kind === 'TEXT';
     const text = isText ? utf8(payload) : '';
-    const engine = isText ? engineHint(text) : '';
+    const application = isText ? c.socketIo.process(text, direction, meta.timeMs) :
+      (kind === 'BINARY' ? c.socketIo.binaryAttachment(payload, direction, meta.timeMs) : null);
     const arrow = direction === 'write' ? '[SEND]' : '[RECEIVE]';
-    const title = arrow + '  WebSocket ' + kind + (isText ? '  ' + (text.length > 100 ? text.slice(0, 100) + '…' : JSON.stringify(text)) : '  ' + payload.length + ' bytes');
+    let title = arrow + '  WebSocket ' + kind + (isText ? '  ' + (text.length > 100 ? text.slice(0, 100) + '…' : JSON.stringify(text)) : '  ' + payload.length + ' bytes');
     const details = [
       'fd=' + c.fd + (c.host ? ' host=' + c.host : ''),
       'opcode=' + meta.opcode + ' fin=' + meta.fin + ' masked=' + meta.masked,
       'payload=' + payload.length + ' bytes',
-      isText ? 'Text payload:\n' + text.slice(0, 12000) : 'Payload hex:\n' + hex(payload, 512)
+      'captured_at_ms=' + (Number.isFinite(meta.timeMs) ? meta.timeMs : 'unknown'),
+      c.handshakeObserved ? 'WebSocket verification=handshake observed' : 'WebSocket verification=inferred from frame and application-protocol signature; HTTP handshake was not captured',
+      isText ? (application ? 'Text payload parsed at application layer; raw preview follows.\n' + text.slice(0, 2048) : 'Text payload:\n' + text.slice(0, 12000)) : 'Payload hex:\n' + hex(payload, 512)
     ];
-    if (engine) details.push(engine);
-    this.emit({ network: true, direction: direction === 'write' ? 'send' : 'receive', protocol: 'WebSocket',
+    let protocol = 'WebSocket';
+    if (application) {
+      protocol = application.protocol;
+      title = arrow + '  ' + application.title + (c.host ? '  [' + c.host + ']' : '');
+      details.push.apply(details, application.details);
+    } else {
+      const engine = isText ? engineHint(text) : '';
+      if (engine) details.push(engine);
+    }
+    this.emit({ network: true, direction: direction === 'write' ? 'send' : 'receive', protocol,
       text: title, preview: details.join('\n'), stack: (stack || []).slice(0, 16), fd: c.fd });
   }
   reset() { this.connections.clear(); this.eventCount = 0; }

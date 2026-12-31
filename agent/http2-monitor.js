@@ -509,7 +509,7 @@ function safeJson(value) { try { return JSON.stringify(value); } catch (e) { ret
 
 function makeDirection() {
   return {
-    buffer: new Uint8Array(0), prefaceChecked: false, synced: false, skipRemaining: 0, stack: [],
+    buffer: new Uint8Array(0), prefaceChecked: false, synced: false, skipRemaining: 0, stack: [], timeMs: 0,
     hpack: new HpackDecoder(), continuation: null, maxFrameSize: 16384
   };
 }
@@ -619,6 +619,7 @@ export class Http2Decoder {
     const c = this.connection(meta);
     const d = c.dirs[meta.direction];
     if (Array.isArray(meta.stack) && meta.stack.length) d.stack = meta.stack.slice(0, 16);
+    d.timeMs = Number.isFinite(meta.timeMs) ? meta.timeMs : Date.now();
     if (meta.totalLength > meta.bytes.length) {
       this.emit(c, 'HTTP/2 capture gap fd=' + c.fd + ' direction=' + meta.direction,
         'TLS payload was truncated (' + meta.bytes.length + '/' + meta.totalLength + '). HTTP/2 framing and HPACK state for this connection were reset to avoid decoding across missing bytes.');
@@ -974,7 +975,7 @@ export class Http2Decoder {
       if (payload.length && this.onWebSocketData) {
         try { this.onWebSocketData({ sslKey: c.key.split('|')[0], fd: c.fd, host: c.host ||
           s.write.headers[':authority'] || '', direction, bytes: payload, totalLength: payload.length,
-          stack: part.stack, tunnel: 'h2', stream }); } catch (e) { /* instrumentation must not affect target */ }
+          stack: part.stack, timeMs: d.timeMs, tunnel: 'h2', stream }); } catch (e) { /* instrumentation must not affect target */ }
       }
     } else {
       appendBody(part, payload);

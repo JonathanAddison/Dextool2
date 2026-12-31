@@ -97,11 +97,12 @@ bash tests/native/run.sh
 
 The JavaScript scenario tests mock Frida's runtime and Java bridge; they validate argument layouts,
 hex/ASCII formatting and truncation, per-second event throttling, `_ex` byte counts, nested wrapper
-de-duplication, TLS error/EOF reporting, late module discovery and listener cleanup. The separate
-HTTP/2 fixtures validate RFC Huffman decoding, HPACK dynamic indexing, fragmented TLS/frame input,
-CONTINUATION assembly, stream/request/response parsing, the supplied stream-77 and stream-31/33
-captures, mid-connection HPACK recovery, SETTINGS-ACK table-size handling, bounded GZIP previews,
-truncated-body rejection and reset after capture loss. These tests do not replace testing against
+de-duplication, TLS error/EOF reporting, late module discovery and listener cleanup. Protocol fixtures
+validate RFC Huffman decoding, HPACK dynamic indexing, fragmented TLS/frame input, CONTINUATION
+assembly, request/response parsing, mid-connection HPACK recovery, SETTINGS-ACK handling, bounded
+GZIP previews, WebSocket handshake and RFC 8441 gating, strict mid-session Socket.IO recognition,
+Engine.IO heartbeat RTT, Socket.IO ACK timing, binary-attachment association and malformed-candidate
+rejection. These tests do not replace testing against
 the target device's ART, actual TLS library build, ABI, or workload.
 
 For a real capture, start Monitor before generating the target app's traffic. Tap an event to inspect
@@ -177,7 +178,7 @@ limit was reached.
 
 ## Capture interpretation: WebSocket and other protocols
 
-`agent/websocket-monitor.js` decodes ordinary RFC 6455 frames only after a correlated HTTP/1.1
+`agent/websocket-monitor.js` normally activates RFC 6455 only after a correlated HTTP/1.1
 opening handshake. The client request must be HTTP/1.1 `GET` with `Connection: Upgrade`,
 `Upgrade: websocket`, version 13 and a canonical 16-byte `Sec-WebSocket-Key`. The server must return
 HTTP/1.1 `101` and the exact SHA-1/Base64 `Sec-WebSocket-Accept` derived from that key and the RFC
@@ -186,6 +187,16 @@ the first frame is not lost when coalesced with the request in one TLS write. Cl
 unmasking, text/binary frames, fragmentation and control frames are decoded with bounded frame and
 message sizes. A selected `Sec-WebSocket-Extensions` extension is reported but not decoded; in
 particular, permessage-deflate payloads are not presented as plaintext messages.
+
+When capture begins after the HTTP Upgrade, the decoder can recover mid-session only after a
+complete, unfragmented text frame passes the direction-specific RFC 6455 mask rule (client writes
+masked, server reads unmasked), canonical length checks and strict UTF-8 validation, and its payload
+contains a structurally valid Socket.IO EVENT or a valid Engine.IO OPEN packet. This is an explicit
+inference path, not proof that the original HTTP handshake succeeded. An isolated text `2` or `3`,
+a plausible binary frame, arbitrary printable text, a fragment, or a frame with invalid JSON does not
+activate inference. The UI marks the result as inferred and states that the handshake was not
+observed. The first qualifying frame is retained and decoded; earlier messages discarded before
+the signature cannot be reconstructed.
 
 HTTP/2 WebSockets are routed according to RFC 8441 rather than by guessing from raw TLS bytes.
 The server must first advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` (setting 0x8) with value 1. The
@@ -199,10 +210,28 @@ treat the whole HTTP/2 connection as a WebSocket connection.
 
 The implementation follows the per-stream negotiation model in [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441)
 and the behavior exposed by the [nghttp2 reference implementation](https://github.com/nghttp2/nghttp2);
-no nghttp2 code or native dependency is bundled into the Frida agent. The decoder does not currently
-implement permessage-deflate decompression, other negotiated WebSocket extensions, or full Engine.IO /
-Socket.IO packet parsing. A text message equal to `2`, `3`, `0{...}`, `40...` or `42...` is annotated
-only as a protocol candidate; handshake and follow-up packets are required to confirm Engine.IO or
-Socket.IO. HTTP/2 DATA bodies may still be content-encoded (for example, GZIP) or serialized in a
-binary application format. Raw TLS capture and protocol decoding remain separate layers; successful
-TLS capture does not imply every application protocol is decoded.
+no nghttp2 code or native dependency is bundled into the Frida agent.
+
+`agent/socketio-monitor.js` decodes Engine.IO packet types and the default Socket.IO packet format
+inside WebSocket text messages. It extracts namespace, packet type, event name, JSON arguments,
+acknowledgment IDs, connect/connect-error/disconnect packets and Engine.IO OPEN metadata. It pairs
+observed PING/PONG packets and computes heartbeat RTT from TLS-capture timestamps (not server-side
+processing time). Socket.IO EVENT acknowledgments are correlated by direction, namespace and ID; an
+ACK whose request predates capture is marked unmatched. Binary EVENT/ACK headers are associated with
+the following binary WebSocket attachment frames and their sizes/sequence are reported, but attachment
+bytes are not yet reconstructed into the original JSON object. The parser implements the default
+Socket.IO packet encoding only; custom parsers such as MessagePack are not decoded.
+
+If the WebSocket handshake was not captured, the Engine.IO version is deliberately reported as
+unconfirmed. A payload that resembles `42/...` is parsed only after the complete WebSocket frame has
+passed strict framing and masking checks and the Socket.IO packet plus JSON event array are valid.
+A single `2` or `3` byte sequence is never sufficient to infer WebSocket. The decoder does not
+implement permessage-deflate decompression or other negotiated WebSocket extensions. HTTP/2 DATA
+bodies may still be content-encoded (for example, GZIP) or serialized in a binary application format.
+Raw TLS capture and protocol decoding remain separate layers; successful TLS capture does not imply
+every application protocol is decoded. Ordinary HTTP/1.1 request/response bodies are not currently
+promoted into application-traffic rows; `URL.openConnection` remains metadata only.
+
+The Monitor UI includes protocol filters for HTTP/2, WebSocket, Engine.IO and Socket.IO, a
+case-insensitive search across event titles/details, captured-direction/protocol counters and an
+auto-scroll toggle. The optional raw-event view remains separate from decoded application events.

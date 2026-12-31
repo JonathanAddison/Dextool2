@@ -128,6 +128,9 @@ int g_themeApplied = -1;
 LogEntry g_detail;
 bool g_detailShow = false, g_detailFocus = false;
 bool g_monitorRaw = false;
+int g_monitorFilter = 0;  // 0 all, 1 HTTP/2, 2 WebSocket, 3 Engine.IO, 4 Socket.IO
+char g_monitorSearch[160] = {0};
+bool g_monitorAutoScroll = true;
 
 void applyTheme() {
   if (g_themeApplied == G.cfg.theme) return;
@@ -645,14 +648,14 @@ void tabRecorder() {
   drawLog("##log", G.recordLog, LogKind::Record, H(14));
 }
 
-void drawMonitorItems(const std::deque<LogEntry>& items, float height) {
+void drawMonitorItems(const std::vector<const LogEntry*>& items, float height) {
   ImGui::BeginChild("##network-items", ImVec2(-FLT_MIN, height), true, ImGuiWindowFlags_HorizontalScrollbar);
   const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f;
   ImGuiListClipper clip;
   clip.Begin((int)items.size());
   while (clip.Step()) {
     for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
-      const LogEntry& e = items[(size_t)i];
+      const LogEntry& e = *items[(size_t)i];
       ImGui::PushID(i);
       const ImVec4 color = e.direction == "send"
         ? ImVec4(0.20f, 0.88f, 0.42f, 1.0f)
@@ -663,7 +666,7 @@ void drawMonitorItems(const std::deque<LogEntry>& items, float height) {
       ImGui::PopID();
     }
   }
-  if (atBottom) ImGui::SetScrollHereY(1.0f);
+  if (g_monitorAutoScroll && atBottom) ImGui::SetScrollHereY(1.0f);
   ImGui::EndChild();
 }
 
@@ -677,11 +680,49 @@ void tabMonitor() {
   if (ImGui::Button("Clear")) { G.monitorItems.clear(); G.monitorLog.clear(); }
   ImGui::SameLine();
   ImGui::TextDisabled("%s", G.monitorOn ? "monitoring" : "stopped");
-  int sent = 0, received = 0;
-  for (const auto& e : G.monitorItems) { if (e.direction == "send") sent++; else if (e.direction == "receive") received++; }
-  ImGui::TextDisabled("Application traffic   sent: %d   received: %d", sent, received);
-  ImGui::TextDisabled("Green = app TO server; red = server TO app. Tap an item for the observed call sequence and decoded headers/body. HTTP/2, HPACK and WebSocket frames are decoded where recognized.");
-  drawMonitorItems(G.monitorItems, H(g_monitorRaw ? 9 : 13));
+
+  int sent = 0, received = 0, h2 = 0, websocket = 0, engine = 0, socketio = 0;
+  std::vector<const LogEntry*> visible;
+  visible.reserve(G.monitorItems.size());
+  const std::string query = lower(g_monitorSearch);
+  const char* filterLabels[] = {"All", "HTTP/2", "WebSocket", "Engine.IO", "Socket.IO"};
+  for (const auto& e : G.monitorItems) {
+    if (e.direction == "send") sent++;
+    else if (e.direction == "receive") received++;
+    if (e.protocol == "HTTP/2") h2++;
+    else if (e.protocol == "WebSocket") websocket++;
+    else if (e.protocol == "Engine.IO") engine++;
+    else if (e.protocol == "Socket.IO") socketio++;
+
+    const bool protocolMatch = g_monitorFilter == 0 ||
+      (g_monitorFilter == 1 && e.protocol == "HTTP/2") ||
+      (g_monitorFilter == 2 && e.protocol == "WebSocket") ||
+      (g_monitorFilter == 3 && e.protocol == "Engine.IO") ||
+      (g_monitorFilter == 4 && e.protocol == "Socket.IO");
+    if (!protocolMatch) continue;
+    if (!query.empty()) {
+      const std::string haystack = lower(e.text + "\n" + e.protocol + "\n" + e.preview);
+      if (haystack.find(query) == std::string::npos) continue;
+    }
+    visible.push_back(&e);
+  }
+
+  ImGui::TextDisabled("Captured events: %d   sent: %d   received: %d", (int)G.monitorItems.size(), sent, received);
+  ImGui::TextDisabled("HTTP/2: %d   WebSocket: %d   Engine.IO: %d   Socket.IO: %d", h2, websocket, engine, socketio);
+  for (int i = 0; i < 5; i++) {
+    if (i) ImGui::SameLine();
+    const bool selected = g_monitorFilter == i;
+    if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+    if (ImGui::SmallButton(filterLabels[i])) g_monitorFilter = i;
+    if (selected) ImGui::PopStyleColor();
+  }
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputTextWithHint("##monitor-search", "Search host, path, event, headers, or body", g_monitorSearch, sizeof g_monitorSearch);
+  if (ImGui::SmallButton(g_monitorAutoScroll ? "Pause auto-scroll" : "Resume auto-scroll")) g_monitorAutoScroll = !g_monitorAutoScroll;
+  ImGui::SameLine();
+  ImGui::TextDisabled("showing %d / %d", (int)visible.size(), (int)G.monitorItems.size());
+  ImGui::TextDisabled("Green = app TO server; red = server TO app. Tap an item for the observed call sequence and decoded protocol details. WebSocket, Engine.IO and Socket.IO are shown as separate layers.");
+  drawMonitorItems(visible, H(g_monitorRaw ? 8 : 11));
   if (ImGui::SmallButton(g_monitorRaw ? "Hide raw TLS / protocol events" : "Show raw TLS / protocol events")) g_monitorRaw = !g_monitorRaw;
   if (g_monitorRaw) drawLog("##ml", G.monitorLog, LogKind::Monitor, H(7));
 }

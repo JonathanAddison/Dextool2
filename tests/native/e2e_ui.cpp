@@ -467,6 +467,14 @@ static void scenarioLogsAndTabs() {
                  {"stack", {{{"c", "okhttp3.Call"}, {"s", "okhttp3.Call.execute(Call.java:2)"}}}}});
   CHECK(hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
   CHECK(hasItem("[RECEIVE] HTTP/2 200 GET /index [api.example.test]"));
+  agentSays(json{{"t", "log"}, {"ch", "network"}, {"direction", "receive"}, {"protocol", "Socket.IO"},
+                 {"text", "[RECEIVE] Socket.IO EVENT /game · update [wss.example.test]"}, {"preview", "event=update"}});
+  CHECK(hasItem("[RECEIVE] Socket.IO EVENT /game · update [wss.example.test]"));
+  tap("Socket.IO"); settle();
+  CHECK(hasItem("[RECEIVE] Socket.IO EVENT /game · update [wss.example.test]"));
+  CHECK(!hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
+  tap("All"); settle();
+  CHECK(hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
   tap("[SEND] HTTP/2 GET /index [api.example.test]"); settle();
   // TextDisabled headings are draw-only and have no ImGui item ID. Verify the
   // details window through its real controls and the selectable captured stack frame.
