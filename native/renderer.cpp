@@ -1,6 +1,5 @@
 #include "state.h"
 #include "diag.h"
-#include "android_text.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_impl_opengl3.h>
@@ -79,130 +78,19 @@ void eglTeardown(Egl& e) {
 }
 
 // ---------------------------------------------------------------------- ImGui
-// ImGui's default ImWchar is 16-bit. Network payloads commonly contain supplementary
-// code points (mathematical alphabets and emoji), so the whole target must be built with
-// IMGUI_USE_WCHAR32. Merge script-specific system fonts into the first font to keep the
-// rest of the UI and all existing ImGui calls on one default font.
-namespace {
-static_assert(sizeof(ImWchar) >= 4, "Build every Dear ImGui translation unit with IMGUI_USE_WCHAR32");
-
-constexpr ImWchar kArabicRanges[] = {
-  0x0600, 0x06FF, 0x0750, 0x077F, 0x08A0, 0x08FF,
-  0xFB50, 0xFDFF, 0xFE70, 0xFEFF, 0
-};
-constexpr ImWchar kHebrewRanges[] = {0x0590, 0x05FF, 0xFB1D, 0xFB4F, 0};
-constexpr ImWchar kArmenianRanges[] = {0x0530, 0x058F, 0};
-constexpr ImWchar kDevanagariRanges[] = {0x0900, 0x097F, 0x1CD0, 0x1CFF, 0xA8E0, 0xA8FF, 0};
-constexpr ImWchar kBengaliRanges[] = {0x0980, 0x09FF, 0};
-constexpr ImWchar kTamilRanges[] = {0x0B80, 0x0BFF, 0};
-constexpr ImWchar kThaiRanges[] = {0x0E00, 0x0E7F, 0};
-constexpr ImWchar kGeorgianRanges[] = {0x10A0, 0x10FF, 0x2D00, 0x2D2F, 0};
-constexpr ImWchar kEthiopicRanges[] = {0x1200, 0x137F, 0};
-constexpr ImWchar kMathRanges[] = {
-  0x2100, 0x22FF, 0x27C0, 0x27EF, 0x2980, 0x29FF,
-  0x1D400, 0x1D7FF, 0
-};
-constexpr ImWchar kEmojiRanges[] = {0x2600, 0x27FF, 0x1F000, 0x1FAFF, 0};
-
-bool mergeFirstAvailable(ImGuiIO& io, float size, const char* family,
-                         const char* const* paths, const ImWchar* ranges) {
-  for (const char* const* candidate = paths; *candidate != nullptr; ++candidate) {
-    const char* path = *candidate;
-    if (access(path, R_OK) != 0) continue;
-    ImFontConfig cfg;
-    cfg.MergeMode = true;
-    cfg.OversampleH = 2;
-    cfg.OversampleV = 1;
-    if (io.Fonts->AddFontFromFileTTF(path, size, &cfg, ranges) != nullptr) {
-      diag::log("font fallback %s: %s", family, path);
-      return true;
-    }
-    diag::log("font fallback rejected %s: %s", family, path);
-  }
-  diag::log("font fallback unavailable: %s", family);
-  return false;
-}
-}  // namespace
-
 void loadFont(ImGuiIO& io, float d) {
   if (!io.Fonts->Fonts.empty()) return;                 // atlas survives surface restarts
-
-  const float px = 16.0f * d;
-  ImFontConfig base;
-  base.OversampleH = 2;
-  base.OversampleV = 1;
-  static const char* kBaseFonts[] = {
-    "/system/fonts/Roboto-Regular.ttf", "/system/fonts/Roboto[wdth,wght].ttf",
-    "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf", nullptr
-  };
-  bool haveBase = false;
-  for (const char* const* p = kBaseFonts; *p != nullptr; ++p) {
-    if (access(*p, R_OK) == 0 && io.Fonts->AddFontFromFileTTF(*p, px, &base, io.Fonts->GetGlyphRangesDefault())) {
-      diag::log("base font: %s", *p);
-      haveBase = true;
-      break;
-    }
+  ImFontConfig fc;
+  fc.OversampleH = 2;
+  static const char* kFonts[] = {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/Roboto[wdth,wght].ttf",
+                                 "/system/fonts/NotoSans-Regular.ttf", "/system/fonts/DroidSans.ttf"};
+  for (const char* p : kFonts) {
+    if (access(p, R_OK) != 0) continue;
+    if (io.Fonts->AddFontFromFileTTF(p, 16.0f * d, &fc)) { diag::log("font %s", p); return; }
   }
-  if (!haveBase) {
-    base.SizePixels = 13.0f * d;
-    io.Fonts->AddFontDefault(&base);
-    diag::log("font: built-in fallback (no system base font found)");
-  }
-
-  // Arabic-script fallback is especially important for Persian names and chat payloads.
-  static const char* kArabicFonts[] = {
-    "/system/fonts/NotoNaskhArabicUI-Regular.ttf", "/system/fonts/NotoNaskhArabic-Regular.ttf",
-    "/system/fonts/NotoSansArabicUI-Regular.ttf", "/system/fonts/NotoSansArabic-Regular.ttf",
-    "/system/fonts/DroidNaskhUI-Regular.ttf", "/system/fonts/DroidNaskh-Regular.ttf", nullptr
-  };
-  mergeFirstAvailable(io, px, "Arabic/Persian", kArabicFonts, kArabicRanges);
-
-  // Supplementary Mathematical Alphanumeric Symbols are used by names such as
-  // 𝕍𝕚𝕪𝕒𝕒𝕟 and 𝑰𝑩𝒆𝒔𝒕. They cannot be represented by a 16-bit ImWchar.
-  static const char* kMathFonts[] = {
-    "/system/fonts/NotoSansMath-Regular.ttf", "/system/fonts/NotoSansSymbols2-Regular.ttf",
-    "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf", "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf", nullptr
-  };
-  mergeFirstAvailable(io, px, "mathematical symbols", kMathFonts, kMathRanges);
-
-  static const char* kHebrewFonts[] = {"/system/fonts/NotoSansHebrew-Regular.ttf", nullptr};
-  static const char* kArmenianFonts[] = {"/system/fonts/NotoSansArmenian-Regular.ttf", nullptr};
-  static const char* kDevanagariFonts[] = {
-    "/system/fonts/NotoSansDevanagariUI-Regular.ttf", "/system/fonts/NotoSansDevanagari-Regular.ttf", nullptr
-  };
-  static const char* kBengaliFonts[] = {
-    "/system/fonts/NotoSansBengaliUI-Regular.ttf", "/system/fonts/NotoSansBengali-Regular.ttf", nullptr
-  };
-  static const char* kTamilFonts[] = {
-    "/system/fonts/NotoSansTamilUI-Regular.ttf", "/system/fonts/NotoSansTamil-Regular.ttf", nullptr
-  };
-  static const char* kThaiFonts[] = {
-    "/system/fonts/NotoSansThaiUI-Regular.ttf", "/system/fonts/NotoSansThai-Regular.ttf", nullptr
-  };
-  static const char* kGeorgianFonts[] = {"/system/fonts/NotoSansGeorgian-Regular.ttf", nullptr};
-  static const char* kEthiopicFonts[] = {"/system/fonts/NotoSansEthiopic-Regular.ttf", nullptr};
-  mergeFirstAvailable(io, px, "Hebrew", kHebrewFonts, kHebrewRanges);
-  mergeFirstAvailable(io, px, "Armenian", kArmenianFonts, kArmenianRanges);
-  mergeFirstAvailable(io, px, "Devanagari", kDevanagariFonts, kDevanagariRanges);
-  mergeFirstAvailable(io, px, "Bengali", kBengaliFonts, kBengaliRanges);
-  mergeFirstAvailable(io, px, "Tamil", kTamilFonts, kTamilRanges);
-  mergeFirstAvailable(io, px, "Thai", kThaiFonts, kThaiRanges);
-  mergeFirstAvailable(io, px, "Georgian", kGeorgianFonts, kGeorgianRanges);
-  mergeFirstAvailable(io, px, "Ethiopic", kEthiopicFonts, kEthiopicRanges);
-
-  // These are outline/monochrome fonts that stb_truetype can rasterize. Android's
-  // NotoColorEmoji.ttf is a CBDT/CBLC bitmap color font and is intentionally not passed
-  // to stb_truetype; doing so creates blank glyphs. Color bitmap emoji need a FreeType
-  // bitmap-capable loader, which this build does not currently link.
-  static const char* kEmojiOutlineFonts[] = {
-    "/system/fonts/NotoEmoji-Regular.ttf", "/system/fonts/NotoEmoji.ttf", nullptr
-  };
-  mergeFirstAvailable(io, px, "monochrome emoji", kEmojiOutlineFonts, kEmojiRanges);
-  static const char* kSymbolFonts[] = {
-    "/system/fonts/NotoSansSymbols2-Regular.ttf", "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
-    "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf", nullptr
-  };
-  mergeFirstAvailable(io, px, "symbols", kSymbolFonts, kEmojiRanges);
+  fc.SizePixels = 13.0f * d;                            // the built-in font, scaled to the screen
+  io.Fonts->AddFontDefault(&fc);
+  diag::log("font: built-in fallback (no system font found)");
 }
 
 void createContext(float d) {
@@ -300,9 +188,6 @@ void renderMain(ANativeWindow* win) {
     return;
   }
   diag::log("imgui gl init ok");
-  // Run Android's text shaping/BiDi/fallback renderer on this attached EGL thread.
-  // If Android APIs are unavailable, the UI shows an ASCII diagnostic instead of misrendering RTL text.
-  android_text::initialize();
   g_renderRunning.store(true);
 
   auto last = Clock::now();
@@ -337,7 +222,6 @@ void renderMain(ANativeWindow* win) {
     glClearColor(0, 0, 0, 0);
     glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    android_text::afterRender();
     if (!eglSwapBuffers(egl.dpy, egl.surf)) {
       const EGLint err = eglGetError();
       if ((swapErrors++ % 120) == 0) diag::log("eglSwapBuffers failed err=0x%x", err);
@@ -351,7 +235,6 @@ void renderMain(ANativeWindow* win) {
     if (spent < minFrame) std::this_thread::sleep_for(minFrame - spent);
   }
   g_renderRunning.store(false);
-  android_text::shutdown();
   ImGui_ImplOpenGL3_Shutdown();
   eglTeardown(egl);
   ANativeWindow_release(win);

@@ -28,10 +28,53 @@ thread ID, file descriptor when the library exposes it, session/context pointer 
 correlating events inside the same process run), module name, transferred length, captured length,
 and optional SNI, TLS version, and cipher. Raw-event details show a bounded 16-byte-offset hex dump with an ASCII column. The application-traffic
 list emits one outbound item when an HTTP/2 request completes and one inbound item when its response
-completes; WebSocket messages are likewise separated by direction. Conscrypt Java hooks capture up
-to 16 Java caller frames at the Java TLS boundary. Native TLS hooks capture up to seven native frames
-per accepted I/O event; these identify native symbols/modules, not Java methods. `URL.openConnection`
-remains a separate Java-level event and is not itself an HTTP request/response body hook.
+completes; WebSocket messages are likewise separated by direction. Conscrypt Java hooks collect up
+to 48 Java frames at the TLS boundary using Frida's `Java.backtrace()` when available. Its frame
+metadata includes the class and method, DEX origin, source filename and line number. The monitor
+removes the `Thread.getStackTrace` / `VMStack` helper frames and the physical Conscrypt boundary frame
+because the event already contains one normalized TLS-boundary row. Remaining frames are classified
+as transport, framework, known dependency, application DEX, low-confidence application candidate,
+or unknown. The native TLS hooks capture up to seven native frames per accepted I/O event; those
+identify native symbols/modules, not Java methods. `URL.openConnection` remains a separate Java-level
+event and is not itself an HTTP request/response body hook.
+
+### Application method attribution
+
+The Details view ranks a **candidate** application method separately from TLS, Conscrypt, Android
+framework and known networking-library wrappers. For outbound writes it prefers an app-Dex method
+whose name suggests sending/dispatching, otherwise the closest app-Dex frame to the TLS boundary.
+For inbound reads it prefers an app-Dex callback/consumer such as `onResponse`, `onMessage`, `onEvent`,
+`onNext` or `onSuccess`; otherwise it shows the closest app-Dex candidate. The application call
+sequence remains clickable to open each class, and the Full observed stack keeps all wrapper frames
+available. Copy text now includes method, source location, DEX origin, role and attribution reason.
+
+DEX origin is evidence of where a class was loaded from, not proof that the class was written by the
+app publisher: third-party libraries may be bundled or obfuscated into the same APK. Known common
+libraries are classified separately by package prefix, but shaded or renamed dependencies may still
+appear as app-Dex candidates. If the Frida Java backtrace API is unavailable, the monitor falls back
+to `StackTraceElement`; those frames have no DEX origin and are explicitly marked low-confidence
+candidates. Native-only TLS captures do not provide Java method names.
+
+A TLS stack is a synchronous stack snapshot. If the application created a request on one thread and
+a networking library sent it later on an executor thread, the earlier request-construction method is
+not present in the TLS call stack. To recover a useful logical send origin without guessing from time
+or payload, the monitor additionally observes `ThreadPoolExecutor.execute(Runnable)`: it records only
+app-Dex frames from the submitting stack, stores them in a bounded Java `IdentityHashMap`, hooks the
+specific Runnable class's `run()` method, and moves that record into a thread-scoped context while that
+exact Runnable is executing. A TLS event on that worker is therefore correlated by Java object identity,
+not by a time window. The capture rate is capped independently (32 executor stacks/second), pending
+records are bounded to 256 and expire after 30 seconds if never run, and all hooks/records are removed
+when Monitor stops. The active task context is retained for the duration of `run()`, including long-lived
+network reader tasks. On outbound TLS writes the executor submission app-Dex frame is shown as the
+logical send origin; on inbound reads it is shown only as a related request origin, never mislabeled as
+the callback that consumed the response. The synchronous read stack remains the source for a real
+`onResponse` / `onMessage` callback when that callback is actually on the stack.
+
+This correlation covers `ThreadPoolExecutor` tasks whose concrete Runnable `run()` method can be
+hooked. It does not prove a logical origin for `Handler`, `ForkJoinPool`, custom executors, native task
+queues, or work handed across another asynchronous boundary; those remain synchronous candidates unless
+a dedicated adapter is added. Obfuscated method names can still be identified by DEX origin/signature,
+but their semantic purpose cannot be inferred from the name alone.
 
 Failed native reads/writes are also recorded. For OpenSSL-compatible APIs the monitor calls
 `SSL_get_error(ssl, return_value)` on the same thread immediately after the failed operation where
@@ -74,8 +117,9 @@ The current source defaults are intentionally bounded:
   being parsed as complete frames. The monitor never allocates the caller's full requested length.
 * At most 96 TLS events are forwarded per second. A dropped-event summary is emitted when the
   next second begins.
-* At most seven native stack frames are attached per accepted TLS I/O event; Java Conscrypt stacks are
-  capped at 16 frames. Both paths remain under the 96-event/second TLS capture limit.
+* At most seven native stack frames or 48 Java frames are attached per accepted TLS I/O event. The
+  native UI displays the application call sequence first and keeps transport/framework frames under
+  a collapsible full-stack section. Both paths remain under the 96-event/second TLS capture limit.
 * The native UI log uses the existing configurable log cap. Clear it during high-volume captures.
 
 These are source constants in `agent/tls-monitor.js`, not runtime UI settings. Raising them increases
@@ -97,13 +141,13 @@ bash tests/native/run.sh
 
 The JavaScript scenario tests mock Frida's runtime and Java bridge; they validate argument layouts,
 hex/ASCII formatting and truncation, per-second event throttling, `_ex` byte counts, nested wrapper
-de-duplication, TLS error/EOF reporting, late module discovery and listener cleanup. Protocol fixtures
-validate RFC Huffman decoding, HPACK dynamic indexing, fragmented TLS/frame input, CONTINUATION
-assembly, request/response parsing, mid-connection HPACK recovery, SETTINGS-ACK handling, bounded
-GZIP previews, WebSocket handshake and RFC 8441 gating, strict mid-session Socket.IO recognition,
-Engine.IO heartbeat RTT, Socket.IO ACK timing, binary-attachment association and malformed-candidate
-rejection. These tests do not replace testing against
-the target device's ART, actual TLS library build, ABI, or workload.
+de-duplication, Java.backtrace DEX-origin/method attribution, suppression of VMStack/TLS duplicates,
+read callback vs. write sender candidate selection, low-confidence fallback classification, async-origin
+caveats, TLS error/EOF reporting, late module discovery and listener cleanup. The separate
+HTTP/2 fixtures validate RFC Huffman decoding, HPACK dynamic indexing, fragmented TLS/frame input,
+CONTINUATION assembly, stream/request/response parsing, the supplied stream-77 capture and reset on
+truncated input. These tests do not replace testing against the target device's ART, actual TLS
+library build, ABI, or workload.
 
 For a real capture, start Monitor before generating the target app's traffic. Tap an event to inspect
 its payload. Interpret `captured < len` as a deliberately truncated capture or an unreadable portion,
@@ -135,126 +179,39 @@ PING, GOAWAY, WINDOW_UPDATE and CONTINUATION. HEADERS/PUSH_PROMISE continuation 
 reassembled before HPACK decoding. HPACK includes the RFC static table, per-direction dynamic
 tables, indexed/literal representations, table-size updates and the complete RFC Huffman code
 alphabet. Dynamic tables are separate for each direction; peer SETTINGS are applied to the
-opposite-direction decoder only when the corresponding SETTINGS ACK is observed. A reduced
-`SETTINGS_HEADER_TABLE_SIZE` is enforced on the encoder direction after that ACK, and the next
-header block must begin with a legal table-size update.
+opposite-direction decoder. Request and response streams are correlated by stream ID. If the
+monitor starts after a peer has populated its HPACK dynamic table, static and literal fields are
+salvaged while unknown dynamic references are omitted; the event is marked `hpack=partial`. A zero
+header-table-size update can re-establish a known empty table. The decoder never substitutes guessed
+header names or values.
 
-Request and response streams are correlated by stream ID. When capture starts after a peer has
-populated its HPACK dynamic table, static and independently decodable literal fields are salvaged;
-unknown dynamic references are omitted, never guessed, and the block is marked `hpack=partial`.
-The decoder also tracks newly observed dynamic entries after attachment. It can resume resolving
-known newest entries while the older table tail remains unknown, and it clears the unknown tail only
-when a zero-size update or observed insertions prove that the old entries have been evicted. A
-missing SETTINGS/ACK history or capture gap marks the affected compression context unknown rather
-than assuming an empty table. The state and eviction model is cross-checked against the HPACK decoder and dynamic-table implementation in [nghttp2 (`lib/nghttp2_hd.c`)](https://github.com/nghttp2/nghttp2/blob/master/lib/nghttp2_hd.c); no native nghttp2 code or dependency is bundled into the Frida agent. See [RFC 7541, Sections 4.2 and 4.3](https://datatracker.ietf.org/doc/html/rfc7541#section-4.2) for the table-size and eviction rules. The decoder never substitutes guessed header names or values.
-
-DATA payloads are reassembled per stream and direction up to the 64 KiB raw-body cap. Text and
-JSON bodies are previewed directly. On Android, completed `content-encoding: gzip` bodies are
-expanded through `java.util.zip.GZIPInputStream` in the deferred protocol-processing queue (never
-inside a native TLS interceptor). The decompressed output is capped at 256 KiB; the captured
-compressed body remains the source record, and the UI preview reports both compressed and expanded
-sizes. Truncated bodies are not decompressed. The adapter uses the Android [GZIPInputStream API](https://developer.android.com/reference/java/util/zip/GZIPInputStream). Unsupported encodings such as Brotli (`br`), invalid
-GZIP streams, missing Java runtime access, and expansion-limit failures remain explicit states; the
-raw compressed bytes are retained. Binary bodies get a bounded hex preview. HEADERS, trailers,
-stream resets, connection shutdown, SETTINGS and framing/HPACK errors are surfaced as raw Monitor
-events.
+DATA payloads are reassembled per stream and direction up to the configured body cap. Text and
+JSON bodies are previewed; `content-encoding: gzip` and `br` are identified but are not decompressed
+in the Frida agent. Binary bodies get a bounded hex preview. HEADERS, trailers, stream resets,
+connection shutdown, SETTINGS and framing/HPACK errors are surfaced as raw Monitor events.
 
 Safety bounds are deliberate: 16 live connections, 32 streams per connection, 256 KiB maximum
-frame (plus one 64 KiB TLS chunk, approximately 320 KiB total incremental buffer), 64 KiB HPACK
-header block/list, 64 KiB body capture per stream direction, 256 KiB decompressed output per body,
-and 96 protocol events per second. A truncated TLS snapshot, dropped TLS event, queue overflow or
-framing-buffer overflow invalidates framing, stream correlation and compression/SETTINGS state
-that could have been affected. Invalidation is deferred off native interceptor callbacks. State
-expires after 120 seconds of inactivity.
+frame (plus one 64 KiB TLS chunk, approximately 320 KiB total incremental buffer), 64 KiB HPACK header block/list,
+64 KiB body capture per stream direction, and 96
+protocol events per second. A truncated TLS snapshot, dropped TLS event, queue overflow or framing
+buffer overflow invalidates the affected decoder state; it is reset rather than continuing with a
+corrupted HPACK table and emitting misleading headers. State expires after 120 seconds of inactivity.
 
 The decoder can synchronize from the HTTP/2 connection preface or from a plausible frame boundary
-when capture starts mid-connection. Mid-connection HPACK decoding remains partial wherever the
-prior dynamic-table history is unavailable; observed newest entries can be recovered, but headers
-that existed only before capture cannot be reconstructed. GZIP decompression does not recover
-ciphertext or bytes omitted by the TLS capture limits. The monitor does not decode HTTP/3/QUIC,
-Brotli payload contents, application-level encryption, or arbitrary proprietary framing. It also
-cannot recover bytes that were not captured because the TLS monitor was started late or a capture
-limit was reached.
+when capture starts mid-connection. Mid-connection HPACK decoding may be partial if earlier dynamic
+table updates were missed; static and literal fields remain available when independently decodable. It
+does not decode HTTP/3/QUIC, Brotli/GZIP payload contents, application-level encryption, or arbitrary
+proprietary framing. It also cannot recover bytes that were not captured because the TLS monitor was
+started late or a capture limit was reached.
 
 ## Capture interpretation: WebSocket and other protocols
 
-`agent/websocket-monitor.js` normally activates RFC 6455 only after a correlated HTTP/1.1
-opening handshake. The client request must be HTTP/1.1 `GET` with `Connection: Upgrade`,
-`Upgrade: websocket`, version 13 and a canonical 16-byte `Sec-WebSocket-Key`. The server must return
-HTTP/1.1 `101` and the exact SHA-1/Base64 `Sec-WebSocket-Accept` derived from that key and the RFC
-6455 GUID. Bytes after the request headers are retained until the server handshake is validated, so
-the first frame is not lost when coalesced with the request in one TLS write. Client masking, server
-unmasking, text/binary frames, fragmentation and control frames are decoded with bounded frame and
-message sizes. A selected `Sec-WebSocket-Extensions` extension is reported but not decoded; in
-particular, permessage-deflate payloads are not presented as plaintext messages.
-
-When capture begins after the HTTP Upgrade, the decoder can recover mid-session only after a
-complete, unfragmented text frame passes the direction-specific RFC 6455 mask rule (client writes
-masked, server reads unmasked), canonical length checks and strict UTF-8 validation, and its payload
-contains a structurally valid Socket.IO EVENT or a valid Engine.IO OPEN packet. This is an explicit
-inference path, not proof that the original HTTP handshake succeeded. An isolated text `2` or `3`,
-a plausible binary frame, arbitrary printable text, a fragment, or a frame with invalid JSON does not
-activate inference. The UI marks the result as inferred and states that the handshake was not
-observed. The first qualifying frame is retained and decoded; earlier messages discarded before
-the signature cannot be reconstructed.
-
-HTTP/2 WebSockets are routed according to RFC 8441 rather than by guessing from raw TLS bytes.
-The server must first advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` (setting 0x8) with value 1. The
-client request must contain `:method = CONNECT`, `:protocol = websocket`, `:scheme`, `:path`,
-`:authority`, and `sec-websocket-version: 13`. The stream is activated only after a successful 2xx
-response. Thereafter, only DATA payloads belonging to that accepted stream enter a separate
-WebSocket framing state machine; other HTTP/2 streams on the same TLS connection remain HTTP/2.
-Stream resets, connection shutdown, capture gaps, state eviction and both-direction stream closure
-discard the associated tunnel state. This follows RFC 8441's per-stream tunnel model; it does not
-treat the whole HTTP/2 connection as a WebSocket connection.
-
-The implementation follows the per-stream negotiation model in [RFC 8441](https://datatracker.ietf.org/doc/html/rfc8441)
-and the behavior exposed by the [nghttp2 reference implementation](https://github.com/nghttp2/nghttp2);
-no nghttp2 code or native dependency is bundled into the Frida agent.
-
-`agent/socketio-monitor.js` decodes Engine.IO packet types and the default Socket.IO packet format
-inside WebSocket text messages. It extracts namespace, packet type, event name, JSON arguments,
-acknowledgment IDs, connect/connect-error/disconnect packets and Engine.IO OPEN metadata. It pairs
-observed PING/PONG packets and computes heartbeat RTT from TLS-capture timestamps (not server-side
-processing time). Socket.IO EVENT acknowledgments are correlated by direction, namespace and ID; an
-ACK whose request predates capture is marked unmatched. Binary EVENT/ACK headers are associated with
-the following binary WebSocket attachment frames and their sizes/sequence are reported, but attachment
-bytes are not yet reconstructed into the original JSON object. The parser implements the default
-Socket.IO packet encoding only; custom parsers such as MessagePack are not decoded.
-
-If the WebSocket handshake was not captured, the Engine.IO version is deliberately reported as
-unconfirmed. A payload that resembles `42/...` is parsed only after the complete WebSocket frame has
-passed strict framing and masking checks and the Socket.IO packet plus JSON event array are valid.
-A single `2` or `3` byte sequence is never sufficient to infer WebSocket. The decoder does not
-implement permessage-deflate decompression or other negotiated WebSocket extensions. HTTP/2 DATA
-bodies may still be content-encoded (for example, GZIP) or serialized in a binary application format.
-Raw TLS capture and protocol decoding remain separate layers; successful TLS capture does not imply
-every application protocol is decoded. Ordinary HTTP/1.1 request/response bodies are not currently
-promoted into application-traffic rows; `URL.openConnection` remains metadata only.
-
-The Monitor UI includes protocol filters for HTTP/2, WebSocket, Engine.IO and Socket.IO, a
-case-insensitive search across event titles/details, captured-direction/protocol counters and an
-auto-scroll toggle. The optional raw-event view remains separate from decoded application events.
-
-## Unicode text rendering in the native monitor
-
-Network strings remain UTF-8 in the agent/JSON/native state path. The monitor UI uses a Dear ImGui font atlas, so a valid UTF-8 string can still render as missing-glyph dots when the atlas has no corresponding glyph. The Android renderer now builds Dear ImGui with `IMGUI_USE_WCHAR32` and merges installed script fonts (including Noto Naskh Arabic/Persian and common additional scripts) plus mathematical-symbol and monochrome-emoji fallbacks when those files exist under `/system/fonts`.
-
-This is glyph coverage, not complete complex-text layout. Dear ImGui 1.90.9 does not implement Unicode bidirectional layout or Arabic shaping; Arabic/Persian text may therefore have correct glyphs but still appear disconnected or in the wrong visual order. Also, Android's `NotoColorEmoji.ttf` uses CBDT/CBLC bitmap color glyphs; this build still uses the default stb_truetype rasterizer, so it deliberately does not load that color font. Monochrome emoji are shown only when an outline emoji font is installed and contains the code points. Full color emoji requires adding a FreeType bitmap-capable font loader and validating it on the target Android version.
-
-## Unicode text rendering in Monitor
-
-Network rows, raw Monitor log rows, and the Details text/preview are rendered through
-`native/android_text.cpp` on the EGL render thread. Ordinary network UTF-8 is decoded
-strictly to UTF-16 and passed to `NewString` (not `NewStringUTF`, which expects
-Modified UTF-8). Android `TextPaint` + `StaticLayout` + `Canvas` perform glyph fallback,
-Arabic/Persian joining and paragraph BiDi; the bitmap is uploaded as an OpenGL ES texture.
-The source string remains unchanged for filtering and Copy text. Supplementary characters
-are preserved as UTF-16 surrogate pairs.
-
-The renderer uses bounded input and texture caches. Long detail strings are split only at
-UTF-8 boundaries, preferring line breaks, and their temporary textures are released after
-ImGui submits the frame. If Android text layout fails, the UI shows an ASCII diagnostic
-placeholder instead of silently drawing malformed Persian text; Copy text still uses the
-original UTF-8. This path must be validated on-device for the target Android build because
-host-side tests cannot execute Android framework text layout or the device's font fallback.
+`agent/websocket-monitor.js` incrementally decodes ordinary RFC 6455 frames in both directions. It
+handles client masking/unmasking, text and binary payloads, fragmentation, and control frames (close,
+ping and pong). It does not currently implement permessage-deflate decompression or full Engine.IO /
+Socket.IO packet parsing. A text message equal to `2`, `3`, `0{...}`, `40...` or `42...` is annotated
+only as a protocol candidate; the WebSocket handshake and follow-up packets are required to confirm
+Engine.IO or Socket.IO. HTTP/2 and WebSocket are separate decoders; HTTP/2 DATA bodies may still be
+content-encoded (for example, GZIP) or serialized in a binary application format. Raw TLS capture and
+protocol decoding remain separate layers; successful TLS capture does not imply every application
+protocol is decoded.

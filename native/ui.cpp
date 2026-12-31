@@ -1,6 +1,5 @@
 #include "state.h"
 #include "diag.h"
-#include "android_text.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
@@ -129,9 +128,6 @@ int g_themeApplied = -1;
 LogEntry g_detail;
 bool g_detailShow = false, g_detailFocus = false;
 bool g_monitorRaw = false;
-int g_monitorFilter = 0;  // 0 all, 1 HTTP/2, 2 WebSocket, 3 Engine.IO, 4 Socket.IO
-char g_monitorSearch[160] = {0};
-bool g_monitorAutoScroll = true;
 
 void applyTheme() {
   if (g_themeApplied == G.cfg.theme) return;
@@ -179,24 +175,83 @@ void showDetail(const LogEntry& e) {
   g_detailFocus = true;
 }
 
+std::string detailCopyText(const LogEntry& e) {
+  std::string out = e.text;
+  if (!e.preview.empty()) out += "\n\n" + e.preview;
+  if (!e.stack.empty()) {
+    out += "\n\nOBSERVED CALL SEQUENCE (TLS boundary toward callers)\n";
+    for (const auto& frame : e.stack) {
+      out += frame.primary ? "[PRIMARY " + frame.role + "] " : "[" + frame.role + "] ";
+      out += frame.c;
+      if (!frame.m.empty()) out += "." + frame.m;
+      if (!frame.file.empty()) {
+        out += " (" + frame.file;
+        if (frame.line > 0) out += ":" + std::to_string(frame.line);
+        out += ")";
+      }
+      if (!frame.origin.empty()) out += "\n  origin=" + frame.origin;
+      if (!frame.signature.empty()) out += "\n  signature=" + frame.signature;
+      if (!frame.source.empty()) out += " source=" + frame.source;
+      if (!frame.confidence.empty()) out += " confidence=" + frame.confidence;
+      if (!frame.reason.empty()) out += "\n  " + frame.reason;
+      out += "\n";
+    }
+  }
+  return out;
+}
+
 // ============================================================================ widgets
-void drawStack(const std::vector<StackFrame>& st) {
+const char* stackRoleLabel(const std::string& role) {
+  if (role == "application") return "APP DEX";
+  if (role == "application-candidate") return "APP CANDIDATE";
+  if (role == "application-origin") return "APP ASYNC ORIGIN";
+  if (role == "dependency") return "LIBRARY";
+  if (role == "transport") return "TLS / TRANSPORT";
+  if (role == "framework") return "ANDROID / JAVA";
+  if (role == "boundary") return "CAPTURE BOUNDARY";
+  if (role == "native") return "NATIVE";
+  return "UNCLASSIFIED";
+}
+
+void drawStack(const std::vector<StackFrame>& st, bool applicationOnly = false) {
+  size_t visible = 0;
   for (size_t i = 0; i < st.size(); i++) {
+    const StackFrame& f = st[i];
+    if (applicationOnly && f.role != "application" && f.role != "application-candidate" &&
+        f.role != "application-origin") continue;
     ImGui::PushID((int)i);
-    ImGui::TextDisabled("%02zu", i + 1);
+    ImGui::TextDisabled("%02zu", ++visible);
     ImGui::SameLine();
-    const bool javaClass = !st[i].c.empty() && st[i].c.find('.') != std::string::npos &&
-                           st[i].c.find('/') == std::string::npos && st[i].c.size() < 240 &&
-                           st[i].c.compare(st[i].c.size() > 3 ? st[i].c.size() - 3 : 0, 3, ".so") != 0;
+    const std::string method = !f.m.empty() ? f.c + "." + f.m : f.s;
+    const bool javaClass = !f.c.empty() && f.c.find('.') != std::string::npos &&
+                           f.c.find('/') == std::string::npos && f.c.size() < 240 &&
+                           f.c.compare(f.c.size() > 3 ? f.c.size() - 3 : 0, 3, ".so") != 0;
+    if (f.primary) {
+      ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 210, 100, 255));
+      ImGui::TextUnformatted("[PRIMARY] ");
+      ImGui::PopStyleColor();
+      ImGui::SameLine();
+    } else {
+      ImGui::TextDisabled("[%s]", stackRoleLabel(f.role));
+      ImGui::SameLine();
+    }
     if (javaClass) {
       ImGui::PushStyleColor(ImGuiCol_Text, typeCol("obj"));
-      if (ImGui::Selectable(st[i].s.c_str())) ui::openClass(st[i].c);
+      if (ImGui::Selectable(method.c_str())) ui::openClass(f.c);
       ImGui::PopStyleColor();
     } else {
-      ImGui::TextWrapped("%s", st[i].s.c_str());
+      ImGui::TextWrapped("%s", method.c_str());
     }
+    if (!f.file.empty() || !f.origin.empty()) {
+      std::string location = f.file;
+      if (f.line > 0) location += ":" + std::to_string(f.line);
+      if (!location.empty()) ImGui::TextDisabled("    %s", location.c_str());
+      if (!f.origin.empty()) ImGui::TextDisabled("    DEX: %s", f.origin.c_str());
+    }
+    if (f.primary && !f.reason.empty()) ImGui::TextWrapped("    %s", f.reason.c_str());
     ImGui::PopID();
   }
+  if (visible == 0 && applicationOnly) ImGui::TextDisabled("No app-Dex frame was identified in this capture stack.");
 }
 
 enum class LogKind { Record, Script, Track, Monitor };
@@ -215,18 +270,7 @@ void drawLog(const char* id, const std::deque<LogEntry>& log, LogKind kind, floa
   while (clip.Step()) {
     for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
       ImGui::PushID(i);
-      bool clicked = false;
-      const bool rendered = kind == LogKind::Monitor &&
-        android_text::selectable("##monitor-raw-row", log[i].text, ImGui::GetFontSize(),
-                                 ImGui::GetColorU32(ImGuiCol_Text), &clicked);
-      if (!rendered) {
-#if defined(__ANDROID__)
-        clicked = ImGui::Selectable("[Android text layout unavailable - open Details to copy the original UTF-8]");
-#else
-        clicked = ImGui::Selectable(log[i].text.c_str());
-#endif
-      }
-      if (clicked) onLogClick(log[i], kind);
+      if (ImGui::Selectable(log[i].text.c_str())) onLogClick(log[i], kind);
       ImGui::PopID();
     }
   }
@@ -439,7 +483,22 @@ void route(const json& j) {
     e.direction = jx::str(j, "direction");
     e.protocol = jx::str(j, "protocol");
     e.networkItem = ch == "network";
-    for (const auto& f : jx::arr(j, "stack")) e.stack.push_back({jx::str(f, "c"), jx::str(f, "s")});
+    for (const auto& f : jx::arr(j, "stack")) {
+      StackFrame frame;
+      frame.c = jx::str(f, "c");
+      frame.s = jx::str(f, "s");
+      frame.m = jx::str(f, "m");
+      frame.file = jx::str(f, "f");
+      frame.origin = jx::str(f, "o");
+      frame.signature = jx::str(f, "signature");
+      frame.role = jx::str(f, "role", "unknown");
+      frame.confidence = jx::str(f, "confidence", "low");
+      frame.source = jx::str(f, "source");
+      frame.reason = jx::str(f, "reason");
+      frame.line = (int)jx::num(f, "l", -1);
+      frame.primary = jx::flag(f, "primary");
+      e.stack.push_back(std::move(frame));
+    }
     if (ch == "track") {
       auto it = G.tracks.find(jx::str(j, "id"));
       if (it != G.tracks.end()) { it->second.log.push_back(e); capLog(it->second.log); }
@@ -660,35 +719,25 @@ void tabRecorder() {
   drawLog("##log", G.recordLog, LogKind::Record, H(14));
 }
 
-void drawMonitorItems(const std::vector<const LogEntry*>& items, float height) {
+void drawMonitorItems(const std::deque<LogEntry>& items, float height) {
   ImGui::BeginChild("##network-items", ImVec2(-FLT_MIN, height), true, ImGuiWindowFlags_HorizontalScrollbar);
   const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f;
   ImGuiListClipper clip;
   clip.Begin((int)items.size());
   while (clip.Step()) {
     for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
-      const LogEntry& e = *items[(size_t)i];
+      const LogEntry& e = items[(size_t)i];
       ImGui::PushID(i);
       const ImVec4 color = e.direction == "send"
         ? ImVec4(0.20f, 0.88f, 0.42f, 1.0f)
         : ImVec4(1.0f, 0.30f, 0.30f, 1.0f);
       ImGui::PushStyleColor(ImGuiCol_Text, color);
-      bool clicked = false;
-      const bool rendered = android_text::selectable("##monitor-row", e.text, ImGui::GetFontSize(),
-                                                       ImGui::GetColorU32(ImGuiCol_Text), &clicked);
-      if (!rendered) {
-#if defined(__ANDROID__)
-        clicked = ImGui::Selectable("[Android text layout unavailable - open Details to copy the original UTF-8]");
-#else
-        clicked = ImGui::Selectable(e.text.c_str());
-#endif
-      }
-      if (clicked) showDetail(e);
+      if (ImGui::Selectable(e.text.c_str())) showDetail(e);
       ImGui::PopStyleColor();
       ImGui::PopID();
     }
   }
-  if (g_monitorAutoScroll && atBottom) ImGui::SetScrollHereY(1.0f);
+  if (atBottom) ImGui::SetScrollHereY(1.0f);
   ImGui::EndChild();
 }
 
@@ -702,49 +751,11 @@ void tabMonitor() {
   if (ImGui::Button("Clear")) { G.monitorItems.clear(); G.monitorLog.clear(); }
   ImGui::SameLine();
   ImGui::TextDisabled("%s", G.monitorOn ? "monitoring" : "stopped");
-
-  int sent = 0, received = 0, h2 = 0, websocket = 0, engine = 0, socketio = 0;
-  std::vector<const LogEntry*> visible;
-  visible.reserve(G.monitorItems.size());
-  const std::string query = lower(g_monitorSearch);
-  const char* filterLabels[] = {"All", "HTTP/2", "WebSocket", "Engine.IO", "Socket.IO"};
-  for (const auto& e : G.monitorItems) {
-    if (e.direction == "send") sent++;
-    else if (e.direction == "receive") received++;
-    if (e.protocol == "HTTP/2") h2++;
-    else if (e.protocol == "WebSocket") websocket++;
-    else if (e.protocol == "Engine.IO") engine++;
-    else if (e.protocol == "Socket.IO") socketio++;
-
-    const bool protocolMatch = g_monitorFilter == 0 ||
-      (g_monitorFilter == 1 && e.protocol == "HTTP/2") ||
-      (g_monitorFilter == 2 && e.protocol == "WebSocket") ||
-      (g_monitorFilter == 3 && e.protocol == "Engine.IO") ||
-      (g_monitorFilter == 4 && e.protocol == "Socket.IO");
-    if (!protocolMatch) continue;
-    if (!query.empty()) {
-      const std::string haystack = lower(e.text + "\n" + e.protocol + "\n" + e.preview);
-      if (haystack.find(query) == std::string::npos) continue;
-    }
-    visible.push_back(&e);
-  }
-
-  ImGui::TextDisabled("Captured events: %d   sent: %d   received: %d", (int)G.monitorItems.size(), sent, received);
-  ImGui::TextDisabled("HTTP/2: %d   WebSocket: %d   Engine.IO: %d   Socket.IO: %d", h2, websocket, engine, socketio);
-  for (int i = 0; i < 5; i++) {
-    if (i) ImGui::SameLine();
-    const bool selected = g_monitorFilter == i;
-    if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-    if (ImGui::SmallButton(filterLabels[i])) g_monitorFilter = i;
-    if (selected) ImGui::PopStyleColor();
-  }
-  ImGui::SetNextItemWidth(-FLT_MIN);
-  ImGui::InputTextWithHint("##monitor-search", "Search host, path, event, headers, or body", g_monitorSearch, sizeof g_monitorSearch);
-  if (ImGui::SmallButton(g_monitorAutoScroll ? "Pause auto-scroll" : "Resume auto-scroll")) g_monitorAutoScroll = !g_monitorAutoScroll;
-  ImGui::SameLine();
-  ImGui::TextDisabled("showing %d / %d", (int)visible.size(), (int)G.monitorItems.size());
-  ImGui::TextDisabled("Green = app TO server; red = server TO app. Tap an item for the observed call sequence and decoded protocol details. WebSocket, Engine.IO and Socket.IO are shown as separate layers.");
-  drawMonitorItems(visible, H(g_monitorRaw ? 8 : 11));
+  int sent = 0, received = 0;
+  for (const auto& e : G.monitorItems) { if (e.direction == "send") sent++; else if (e.direction == "receive") received++; }
+  ImGui::TextDisabled("Application traffic   sent: %d   received: %d", sent, received);
+  ImGui::TextDisabled("Green = app TO server; red = server TO app. Tap an item for the observed call sequence and decoded headers/body. HTTP/2, HPACK and WebSocket frames are decoded where recognized.");
+  drawMonitorItems(G.monitorItems, H(g_monitorRaw ? 9 : 13));
   if (ImGui::SmallButton(g_monitorRaw ? "Hide raw TLS / protocol events" : "Show raw TLS / protocol events")) g_monitorRaw = !g_monitorRaw;
   if (g_monitorRaw) drawLog("##ml", G.monitorLog, LogKind::Monitor, H(7));
 }
@@ -1150,17 +1161,6 @@ void drawMenu(ImGuiIO& io) {
   g_selectClasses = false;
 }
 
-void drawNetworkText(const std::string& text) {
-  if (text.empty()) return;
-  if (!android_text::wrapped(text, ImGui::GetFontSize(), ImGui::GetColorU32(ImGuiCol_Text))) {
-#if defined(__ANDROID__)
-    ImGui::TextWrapped("[Android text layout failed; original UTF-8 remains available through Copy text]");
-#else
-    ImGui::TextWrapped("%s", text.c_str());
-#endif
-  }
-}
-
 void drawDetail(ImGuiIO& io) {
   if (!g_detailShow) return;
   const float d = g_density.load();
@@ -1173,21 +1173,63 @@ void drawDetail(ImGuiIO& io) {
     ImGui::BeginChild("##detail-content", ImVec2(-FLT_MIN, std::max(40.0f, ImGui::GetContentRegionAvail().y - footer)), true,
                       ImGuiWindowFlags_HorizontalScrollbar);
     if (g_detail.networkItem) {
-      ImGui::TextDisabled("OBSERVED METHOD / CALL SEQUENCE");
+      ImGui::TextDisabled("APPLICATION METHOD / CALL SEQUENCE");
       ImGui::TextWrapped("%s", g_detail.direction == "send" ? "Application TO server" : "Server TO application");
-      if (!g_detail.stack.empty()) {
-        ImGui::TextDisabled("Stack order: TLS/network boundary TO callers. Java class names are clickable.");
-        drawStack(g_detail.stack);
+      const StackFrame* primary = nullptr;
+      size_t appFrames = 0;
+      for (const auto& frame : g_detail.stack) {
+        if (frame.role == "application" || frame.role == "application-candidate" ||
+            frame.role == "application-origin") appFrames++;
+        if (frame.primary) primary = &frame;
+      }
+      if (primary) {
+        ImGui::TextDisabled(primary->role == "application-origin" ? "LIKELY LOGICAL SEND ORIGIN" : "LIKELY PRIMARY APPLICATION METHOD");
+        const std::string primaryName = primary->c + (primary->m.empty() ? "" : "." + primary->m);
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 210, 100, 255));
+        if (ImGui::Selectable(primaryName.c_str())) ui::openClass(primary->c);
+        ImGui::PopStyleColor();
+        ImGui::TextDisabled("Candidate confidence: %s · classification: %s", primary->confidence.c_str(),
+                            stackRoleLabel(primary->role));
+        if (!primary->file.empty()) ImGui::TextDisabled("Source: %s%s", primary->file.c_str(),
+          primary->line > 0 ? (":" + std::to_string(primary->line)).c_str() : "");
+        if (!primary->origin.empty()) ImGui::TextDisabled("DEX origin: %s", primary->origin.c_str());
+        if (!primary->signature.empty()) ImGui::TextWrapped("Method signature: %s", primary->signature.c_str());
+        if (!primary->source.empty()) ImGui::TextDisabled("Stack metadata source: %s", primary->source.c_str());
+        if (!primary->reason.empty()) ImGui::TextWrapped("%s", primary->reason.c_str());
+        ImGui::TextDisabled("DEX origin identifies the defining APK/DEX, not whether that class is first-party or a library bundled in the APK.");
+        if (primary->role == "application-origin") {
+          ImGui::TextWrapped("This logical send origin was captured at executor submission and correlated by exact Runnable identity with the task that later performed TLS I/O.");
+        }
       } else {
+        const StackFrame* relatedOrigin = nullptr;
+        for (const auto& frame : g_detail.stack) if (frame.role == "application-origin") { relatedOrigin = &frame; break; }
+        if (relatedOrigin && g_detail.direction == "receive") {
+          ImGui::TextDisabled("RELATED ASYNC REQUEST ORIGIN (NOT THE RECEIVE CALLBACK)");
+          const std::string originName = relatedOrigin->c + (relatedOrigin->m.empty() ? "" : "." + relatedOrigin->m);
+          if (ImGui::Selectable(originName.c_str())) ui::openClass(relatedOrigin->c);
+          ImGui::TextWrapped("This app-Dex method submitted the executor task associated with the network exchange. It is not claimed to be the method that consumed the received payload.");
+        } else {
+          ImGui::TextWrapped("No reliable application-Dex method candidate was found at this TLS boundary. The stack may be asynchronous, native-only, obfuscated, or the Java origin may be unavailable.");
+        }
+      }
+      if (appFrames > 0) {
+        ImGui::Separator();
+        ImGui::TextDisabled("APPLICATION CALL SEQUENCE / DEX CANDIDATES (%zu frame(s))", appFrames);
+        drawStack(g_detail.stack, true);
+      }
+      if (!g_detail.stack.empty() && ImGui::CollapsingHeader("Full observed stack (TLS, framework and dependencies)")) {
+        ImGui::TextDisabled("Frames are ordered from the TLS boundary toward callers. APP ASYNC ORIGIN frames were captured at executor submission and correlated to this exact Runnable; ordinary app-Dex frames are from the synchronous TLS stack. Other async mechanisms may still hide an earlier caller.");
+        drawStack(g_detail.stack, false);
+      } else if (g_detail.stack.empty()) {
         ImGui::TextWrapped("No caller stack was available at this capture boundary. The traffic direction and protocol data are still shown below.");
       }
       ImGui::Separator();
       ImGui::TextDisabled("DECODED NETWORK DETAILS");
-      drawNetworkText(g_detail.text);
-      if (!g_detail.preview.empty()) { ImGui::Separator(); drawNetworkText(g_detail.preview); }
+      ImGui::TextWrapped("%s", g_detail.text.c_str());
+      if (!g_detail.preview.empty()) { ImGui::Separator(); ImGui::TextUnformatted(g_detail.preview.c_str()); }
     } else {
-      drawNetworkText(g_detail.text);
-      if (!g_detail.preview.empty()) { ImGui::Separator(); drawNetworkText(g_detail.preview); }
+      ImGui::TextWrapped("%s", g_detail.text.c_str());
+      if (!g_detail.preview.empty()) { ImGui::Separator(); ImGui::TextUnformatted(g_detail.preview.c_str()); }
       if (!g_detail.stack.empty()) {
         ImGui::Separator();
         ImGui::TextDisabled("caller stack (Java frames are clickable; native frames are informational)");
@@ -1195,7 +1237,7 @@ void drawDetail(ImGuiIO& io) {
       }
     }
     ImGui::EndChild();
-    if (ImGui::Button("Copy text")) copyText(g_detail.preview.empty() ? g_detail.text : g_detail.text + "\n" + g_detail.preview);
+    if (ImGui::Button("Copy text")) copyText(detailCopyText(g_detail));
     ImGui::SameLine();
     if (ImGui::Button("Close")) g_detailShow = false;
   }

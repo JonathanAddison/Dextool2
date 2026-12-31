@@ -16,7 +16,8 @@ const builtins = new Map();
 let hseq = 0;
 
 export const model = {
-  stack: [],              // [{c, m, s}] returned by Thread.getStackTrace()
+  stack: [],              // StackTraceElement fallback: [{c, m, s}]
+  backtrace: [],          // Frida Java.backtrace() frames with DEX origin and source metadata
   registered: [],         // specs passed to Java.registerClass
   sdk: 30,
   universal: false,
@@ -26,7 +27,7 @@ export const model = {
 
 export function resetModel() {
   defs.clear(); instances.clear(); wrappers.clear(); builtins.clear();
-  model.stack = []; model.registered.length = 0; model.universal = false;
+  model.stack = []; model.backtrace = []; model.registered.length = 0; model.universal = false;
   model.uncaughtHandler = null; model.inserted = []; model.out = null; model.clipboard = null;
   installBuiltins();
 }
@@ -243,6 +244,18 @@ function installBuiltins() {
     getDefaultUncaughtExceptionHandler: () => model.uncaughtHandler,
     setDefaultUncaughtExceptionHandler: h => { model.uncaughtHandler = h; }
   });
+  builtins.set('java.util.IdentityHashMap', {
+    $new: () => {
+      const map = new Map();
+      return {
+        put(key, value) { const old = map.get(key); map.set(key, value); return old === undefined ? null : old; },
+        get(key) { return map.has(key) ? map.get(key) : null; },
+        remove(key) { const old = map.get(key); map.delete(key); return old === undefined ? null : old; },
+        clear() { map.clear(); },
+        size() { return map.size; }
+      };
+    }
+  });
   builtins.set('java.lang.String', { $new: s => strObj(String(s)) });
   builtins.set('android.util.Log', { getStackTraceString: e => 'trace of ' + String(e) });
   builtins.set('android.os.Build$VERSION', { SDK_INT: { get value() { return model.sdk; } } });
@@ -297,6 +310,7 @@ const Java = {
   cast: o => o,
   array: (type, arr) => arr,
   vm: { tryGetEnv: () => ({}) },
+  backtrace: options => ({ id: 'mock-backtrace', frames: model.backtrace.slice(0, options && options.limit ? options.limit : 16) }),
   enumerateLoadedClassesSync: () => [...defs.keys()],
   enumerateClassLoadersSync: () => [loaders.app, loaders.plugin],
   ClassFactory: {

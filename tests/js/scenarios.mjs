@@ -690,6 +690,30 @@ test('features: Conscrypt fallback captures direct-buffer and heap ByteBuffer pa
   const heapRead = nativeOverload(
     ['long', '[B', 'int', 'int', 'org.conscrypt.SSLHandshakeCallbacks'],
     (ssl, bytes, offset, length, callbacks) => { bytes[offset] = 0x4f; bytes[offset + 1] = 0x4b; bytes[offset + 2] = 0x21; return 3; });
+  const taskRun = nativeOverload([], () => {
+    model.backtrace = [
+      { className: 'com.android.org.conscrypt.NativeCrypto', methodName: 'ENGINE_SSL_write_direct', origin: '/system/framework/conscrypt.jar' },
+      { className: 'okhttp3.internal.http2.Http2Writer', methodName: 'data', origin: '/data/app/com.example.game/base.apk' },
+      { className: 'java.util.concurrent.ThreadPoolExecutor', methodName: 'runWorker', origin: '/system/framework/core-oj.jar' }
+    ];
+    directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 8, {});
+    model.backtrace = [
+      { className: 'com.android.org.conscrypt.NativeCrypto', methodName: 'ENGINE_SSL_read_heap', origin: '/system/framework/conscrypt.jar' },
+      { className: 'okio.RealBufferedSource', methodName: 'read', origin: '/data/app/com.example.game/base.apk' },
+      { className: 'java.util.concurrent.ThreadPoolExecutor', methodName: 'runWorker', origin: '/system/framework/core-oj.jar' }
+    ];
+    heapRead.implementation.call({}, '8738', new Array(8).fill(0), 0, 8, {});
+  });
+  const task = {
+    $className: 'com.example.NetworkTask',
+    getClass() { return { getName: () => 'com.example.NetworkTask' }; },
+    run() { return taskRun.implementation ? taskRun.implementation.call(this) : taskRun.call(this); }
+  };
+  const execute = nativeOverload(['java.lang.Runnable'], runnable => runnable.run());
+  setBuiltin('com.example.NetworkTask', { run: { overloads: [taskRun] } });
+  setBuiltin('java.util.concurrent.ThreadPoolExecutor', {
+    execute: { overload: () => execute, overloads: [execute] }
+  });
   const NativeCrypto = {
     ENGINE_SSL_write_direct: { overloads: [directWrite] },
     ENGINE_SSL_read_heap: { overloads: [heapRead] }
@@ -701,22 +725,110 @@ test('features: Conscrypt fallback captures direct-buffer and heap ByteBuffer pa
   assert.ok(directWrite.implementation);
   assert.ok(heapRead.implementation);
 
-  model.stack = [{ c: 'com.example.ProfileApi', m: 'loadProfile', s: 'com.example.ProfileApi.loadProfile(ProfileApi.java:42)' }];
+  model.stack = [
+    { c: 'java.lang.Thread', m: 'getStackTrace', s: 'java.lang.Thread.getStackTrace(Thread.java:1)' },
+    { c: 'dalvik.system.VMStack', m: 'getThreadStackTrace', s: 'dalvik.system.VMStack.getThreadStackTrace(VMStack.java:1)' },
+    { c: 'com.android.org.conscrypt.NativeCrypto', m: 'ENGINE_SSL_write_direct', s: 'com.android.org.conscrypt.NativeCrypto.ENGINE_SSL_write_direct(NativeCrypto.java:1)' },
+    { c: 'com.example.ProfileApi', m: 'loadProfile', s: 'com.example.ProfileApi.loadProfile(ProfileApi.java:42)' }
+  ];
   directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 8, {});
   let e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_write_direct/.test(x.text)).at(-1);
   assert.match(e.text, /len=5 captured=5/);
   assert.match(e.preview, /44 49 52 45 43/); // DIRECT
   assert.equal(e.stack[0].s, 'TLS write com.android.org.conscrypt.NativeCrypto.ENGINE_SSL_write_direct');
+  assert.equal(e.stack.filter(f => f.role === 'boundary').length, 1);
+  assert.ok(!e.stack.some(f => f.c === 'java.lang.Thread' || f.c === 'dalvik.system.VMStack'));
+  assert.ok(!e.stack.some(f => f.c === 'com.android.org.conscrypt.NativeCrypto' && f.role !== 'boundary'));
+  const legacyCandidate = e.stack.find(f => f.c === 'com.example.ProfileApi');
+  assert.equal(legacyCandidate.role, 'application-candidate');
+  assert.equal(legacyCandidate.confidence, 'low');
   assert.ok(e.stack.some(f => f.s === 'com.example.ProfileApi.loadProfile(ProfileApi.java:42)'));
 
   const bytes = new Array(16).fill(0);
+  model.backtrace = [
+    { className: 'java.lang.Thread', methodName: 'getStackTrace', origin: '/system/framework/core-oj.jar', fileName: 'Thread.java', lineNumber: 100 },
+    { className: 'com.android.org.conscrypt.NativeCrypto', methodName: 'ENGINE_SSL_write_direct', origin: '/system/framework/conscrypt.jar', fileName: 'NativeCrypto.java', lineNumber: 120 },
+    { className: 'okio.RealBufferedSink', methodName: 'write', origin: '/data/app/com.example.game/base.apk', fileName: 'RealBufferedSink.kt', lineNumber: 88 },
+    { className: 'f7.e', methodName: 'v', origin: '/data/app/com.example.game/base.apk', fileName: 'SourceFile', lineNumber: -1 },
+    { className: 'a0.t0', methodName: 'sendMessage', origin: '/data/app/com.example.game/base.apk', fileName: 'SourceFile', lineNumber: -1, signature: 'La0/t0;,sendMessage,([B)V' },
+    { className: 'java.util.concurrent.ThreadPoolExecutor', methodName: 'runWorker', origin: '/system/framework/core-oj.jar', fileName: 'ThreadPoolExecutor.java', lineNumber: 1128 }
+  ];
+  directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 8, {});
+  e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_write_direct/.test(x.text)).at(-1);
+  assert.ok(!e.stack.some(f => f.c === 'java.lang.Thread'));
+  assert.equal(e.stack.filter(f => f.role === 'boundary' && f.c === 'com.android.org.conscrypt.NativeCrypto').length, 1, 'one normalized TLS boundary, no duplicate physical NativeCrypto frame');
+  assert.ok(!e.stack.some(f => f.c === 'dalvik.system.VMStack'));
+  assert.equal(e.stack.find(f => f.c === 'okio.RealBufferedSink').role, 'dependency');
+  assert.equal(e.stack.find(f => f.c === 'f7.e').role, 'application');
+  const sendPrimary = e.stack.find(f => f.primary);
+  assert.equal(sendPrimary.c, 'a0.t0');
+  assert.equal(sendPrimary.m, 'sendMessage');
+  assert.equal(sendPrimary.confidence, 'medium');
+  assert.match(sendPrimary.o, /base.apk/);
+  assert.match(sendPrimary.signature, /sendMessage/);
+  assert.equal(sendPrimary.source, 'frida-java-backtrace');
+
+  // If the send happens on an executor worker and the business method was
+  // already returned, the TLS stack cannot invent that earlier caller.
+  model.backtrace = [
+    { className: 'com.android.org.conscrypt.NativeCrypto', methodName: 'ENGINE_SSL_write_direct', origin: '/system/framework/conscrypt.jar' },
+    { className: 'f7.e', methodName: 'v', origin: '/data/app/com.example.game/base.apk', fileName: 'SourceFile', lineNumber: -1 },
+    { className: 'java.util.concurrent.ThreadPoolExecutor', methodName: 'runWorker', origin: '/system/framework/core-oj.jar' }
+  ];
+  directWrite.implementation.call({}, '8738', {}, String(BASE + 0x1000), 8, {});
+  e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_write_direct/.test(x.text)).at(-1);
+  const asyncPrimary = e.stack.find(f => f.primary);
+  assert.equal(asyncPrimary.c, 'f7.e');
+  assert.match(asyncPrimary.reason, /earlier enqueue\/request-construction method is not necessarily on this stack/);
+
+  model.backtrace = [
+    { className: 'com.android.org.conscrypt.NativeCrypto', methodName: 'ENGINE_SSL_read_heap', origin: '/system/framework/conscrypt.jar' },
+    { className: 'okio.RealBufferedSource', methodName: 'read', origin: '/data/app/com.example.game/base.apk', fileName: 'RealBufferedSource.kt', lineNumber: 90 },
+    { className: 'f7.e', methodName: 'v', origin: '/data/app/com.example.game/base.apk', fileName: 'SourceFile', lineNumber: -1 },
+    { className: 'a0.t0', methodName: 'onResponse', origin: '/data/app/com.example.game/base.apk', fileName: 'SourceFile', lineNumber: -1, signature: 'La0/t0;,onResponse,(Lokhttp3/Call;Lokhttp3/Response;)V' },
+    { className: 'java.util.concurrent.ThreadPoolExecutor', methodName: 'runWorker', origin: '/system/framework/core-oj.jar' }
+  ];
   heapRead.implementation.call({}, '8738', bytes, 2, 8, {});
   e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_read_heap/.test(x.text)).at(-1);
   assert.match(e.text, /len=3 captured=3/);
   assert.match(e.preview, /4f 4b 21/);
+  const receivePrimary = e.stack.find(f => f.primary);
+  assert.equal(receivePrimary.c, 'a0.t0');
+  assert.equal(receivePrimary.m, 'onResponse');
+  assert.match(receivePrimary.reason, /callback/);
+
+  // Correlate an asynchronous send to the app-Dex method that submitted the
+  // exact Runnable. The later TLS worker stack contains only transport/library
+  // frames; timestamps alone are not used to manufacture an origin.
+  model.backtrace = [
+    { className: 'java.util.concurrent.ThreadPoolExecutor', methodName: 'execute', origin: '/system/framework/core-oj.jar' },
+    { className: 'a0.t0', methodName: 'sendMessage', origin: '/data/app/com.example.game/base.apk', fileName: 'SourceFile', lineNumber: -1,
+      signature: 'La0/t0;,sendMessage,([B)V' },
+    { className: 'android.view.View', methodName: 'performClick', origin: '/system/framework/framework.jar' }
+  ];
+  const executeImplementation = execute.implementation;
+  assert.equal(typeof executeImplementation, 'function');
+  executeImplementation.call({}, task);
+  e = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_write_direct/.test(x.text)).at(-1);
+  const logicalOrigin = e.stack.find(f => f.role === 'application-origin' && f.primary);
+  assert.ok(logicalOrigin);
+  assert.equal(logicalOrigin.c, 'a0.t0');
+  assert.equal(logicalOrigin.m, 'sendMessage');
+  assert.equal(logicalOrigin.confidence, 'medium');
+  assert.equal(logicalOrigin.source, 'executor-runnable-correlation');
+  assert.match(logicalOrigin.reason, /exact Runnable/);
+  assert.ok(e.stack.some(f => f.c === 'okhttp3.internal.http2.Http2Writer' && f.role === 'dependency'));
+  const asyncRead = sentOf('log').filter(x => x.ch === 'monitor' && /ENGINE_SSL_read_heap/.test(x.text)).at(-1);
+  assert.ok(asyncRead);
+  const relatedRequestOrigin = asyncRead.stack.find(f => f.role === 'application-origin');
+  assert.ok(relatedRequestOrigin);
+  assert.equal(relatedRequestOrigin.primary, false, 'a request submitter is not mislabeled as the receive callback');
+  assert.equal(asyncRead.stack.some(f => f.primary), false);
   features.monitor(false);
   assert.equal(directWrite.implementation, null);
   assert.equal(heapRead.implementation, null);
+  assert.equal(execute.implementation, null, 'executor hook is restored on Stop');
+  assert.equal(taskRun.implementation, null, 'Runnable hook is restored on Stop');
 });
 
 test('features: Conscrypt Java and native TLS boundaries deduplicate by thread and session', () => {

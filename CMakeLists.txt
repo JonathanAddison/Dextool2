@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 add_library(tool SHARED
-  native/main.cpp native/renderer.cpp native/ui.cpp native/android_text.cpp native/diag.cpp
+  native/main.cpp native/renderer.cpp native/ui.cpp native/diag.cpp
   ${IMGUI_DIR}/imgui.cpp ${IMGUI_DIR}/imgui_draw.cpp
   ${IMGUI_DIR}/imgui_tables.cpp ${IMGUI_DIR}/imgui_widgets.cpp
   ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
@@ -15,7 +15,7 @@ target_include_directories(tool PRIVATE
   native ${GUM_DIR} ${IMGUI_DIR} ${IMGUI_DIR}/backends
   ${IMGUI_DIR}/misc/cpp ${JSON_DIR} ${GEN_DIR})
 
-target_compile_definitions(tool PRIVATE IMGUI_IMPL_OPENGL_ES3 IMGUI_USE_WCHAR32)
+target_compile_definitions(tool PRIVATE IMGUI_IMPL_OPENGL_ES3)
 # -Wall -Wextra is diagnostic only (no -Werror): a warning in a vendored dependency
 # (ImGui, the Frida devkit header) must never fail CI, only our own four files should
 # ever need to be kept warning-clean.

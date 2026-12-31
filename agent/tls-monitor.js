@@ -229,7 +229,7 @@ function captureNativeStack(context) {
     const out = [];
     for (let i = 0; i < frames.length && i < 7; i++) {
       const sym = DebugSymbol.fromAddress(frames[i]);
-      out.push({ c: str(sym.moduleName, ''), s: str(sym, str(frames[i])) });
+      out.push({ c: str(sym.moduleName, ''), s: str(sym, str(frames[i])), role: 'native', confidence: 'medium', primary: false });
     }
     return out;
   } catch (e) { return []; }
@@ -239,20 +239,362 @@ function currentThreadId() {
   try { return Process.getCurrentThreadId(); } catch (e) { return 0; }
 }
 
-// Conscrypt's Java boundary is a safe place to collect the real Java caller chain.
-// Native Interceptor callbacks never call into Java; they use native backtraces instead.
-function captureJavaStack() {
+const JAVA_STACK_LIMIT = 48;
+const STACK_OUTPUT_LIMIT = 48;
+const ASYNC_TASK_ORIGIN_LIMIT = 256;
+const ASYNC_TASK_ORIGIN_TTL_MS = 30000;
+const ASYNC_RUN_HOOK_CLASS_LIMIT = 128;
+const ASYNC_STACK_CAPTURE_LIMIT_PER_SECOND = 32;
+const TRANSPORT_CLASS = /^(?:com\.android\.org\.conscrypt\.|org\.conscrypt\.|javax\.net\.|sun\.security\.ssl\.|com\.android\.okhttp\.|com\.android\.org\.apache\.http\.|org\.apache\.http\.)/;
+const FRAMEWORK_CLASS = /^(?:java\.|javax\.|android\.|androidx\.|com\.android\.|dalvik\.|libcore\.|sun\.|jdk\.)/;
+const DEPENDENCY_CLASS = /^(?:okhttp3\.|okio\.|retrofit2\.|com\.squareup\.|io\.reactivex\.|io\.ktor\.|io\.grpc\.|io\.netty\.|org\.chromium\.|kotlin\.|kotlinx\.|org\.jetbrains\.|com\.google\.(?:gson|firebase|android\.gms)\.|com\.fasterxml\.|org\.apache\.|org\.greenrobot\.|com\.facebook\.|com\.android\.volley\.)/;
+const SEND_METHOD = /^(?:send|sendMessage|sendRequest|write|writeTo|emit|publish|enqueue|execute|newCall|request|post|put|connect|flush|dispatch|submit)(?:$|[A-Z_])/i;
+const RECEIVE_METHOD = /^(?:onResponse|onMessage|onEvent|onNext|onSuccess|onData|onReceive|receive|handleMessage|handleEvent|accept|readResponse|parseResponse)(?:$|[A-Z_])/i;
+const ASYNC_CLASS = /(?:ThreadPoolExecutor|ScheduledThreadPoolExecutor|ForkJoinPool|Handler|Looper|AsyncTask|RxJava|coroutines|DispatchedTask|Executor)/i;
+
+function isAppDexOrigin(origin) {
+  const value = str(origin, '');
+  return /\/data\/app\/|\/data\/data\/|\/data\/user(?:_de)?\/|\/storage\/emulated\/\d+\/Android\/data\//.test(value) &&
+    /\.(?:apk|dex|jar)(?:!|\/|$)/i.test(value);
+}
+
+function classifyJavaFrame(c, origin, source) {
+  if (TRANSPORT_CLASS.test(c)) return { role: 'transport', confidence: 'high' };
+  if (DEPENDENCY_CLASS.test(c)) return { role: 'dependency', confidence: 'high' };
+  if (FRAMEWORK_CLASS.test(c)) return { role: 'framework', confidence: 'high' };
+  if (isAppDexOrigin(origin)) return { role: 'application', confidence: 'medium' };
+  // Older Frida bridges expose StackTraceElement only. Keep non-framework
+  // frames visible as low-confidence candidates instead of asserting they are app code.
+  if (source === 'thread-stack' && c) return { role: 'application-candidate', confidence: 'low' };
+  return { role: 'unknown', confidence: 'low' };
+}
+
+function formatJavaFrame(frame) {
+  const c = str(frame.c, 'unknown');
+  const method = str(frame.m, '<unknown>');
+  const file = str(frame.f, '');
+  const line = Number.isFinite(frame.l) && frame.l > 0 ? frame.l : -1;
+  const location = file ? file + (line > 0 ? ':' + line : '') : '';
+  return (c + '.' + method + (location ? '(' + location + ')' : '()')).slice(0, 320);
+}
+
+function shouldSkipJavaFrame(frame, boundaryClass, boundaryMethod) {
+  const c = str(frame.c, '');
+  const method = str(frame.m, '');
+  if (!c || c.startsWith('re.tool.') || c.startsWith('re.frida.') || c.startsWith('com.frida.') || c.startsWith('frida.')) return true;
+  if ((c === 'java.lang.Thread' && method === 'getStackTrace') ||
+      (c === 'dalvik.system.VMStack' && method === 'getThreadStackTrace')) return true;
+  // Java.backtrace includes the hooked NativeCrypto method itself. The monitor
+  // adds one normalized TLS-boundary row, so keeping this physical frame would
+  // display the same method twice and make it look like an application caller.
+  if (boundaryClass && c === boundaryClass && (!boundaryMethod || method === boundaryMethod)) return true;
+  return false;
+}
+
+function choosePrimaryApplicationFrame(frames, direction) {
+  const candidates = [];
+  for (let i = 0; i < frames.length; i++) {
+    if (frames[i].role === 'application' || frames[i].role === 'application-candidate') candidates.push({ frame: frames[i], index: i });
+  }
+  if (!candidates.length) return;
+
+  let chosen = null;
+  if (direction === 'read') {
+    // The app callback/consumer is generally farther out than the stream/parser
+    // methods. Prefer semantic callback names, scanning from the TLS boundary
+    // toward the application entry point.
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      if (RECEIVE_METHOD.test(candidates[i].frame.m)) { chosen = candidates[i]; break; }
+    }
+    if (!chosen) chosen = candidates[0];
+  } else {
+    // For synchronous writes the closest app DEX method is the immediate caller.
+    // Prefer a method whose name describes sending when one is visible.
+    chosen = candidates.find(x => SEND_METHOD.test(x.frame.m)) || candidates[0];
+  }
+
+  const frame = chosen.frame;
+  frame.primary = true;
+  const asyncBoundary = frames.some(f => ASYNC_CLASS.test(f.c));
+  const semantic = direction === 'read' ? RECEIVE_METHOD.test(frame.m) : SEND_METHOD.test(frame.m);
+  frame.reason = semantic
+    ? (direction === 'read' ? 'Application callback name matches a receive/consume method.' : 'Application method name matches a send/dispatch method.')
+    : (direction === 'read' ? 'Closest app-Dex candidate in the observed receive call chain; callback name is obfuscated or unavailable.' : 'Closest app-Dex candidate in the observed write call chain.');
+  if (direction === 'write' && asyncBoundary && !semantic) {
+    frame.reason += ' An asynchronous executor boundary is present; the earlier enqueue/request-construction method is not necessarily on this stack.';
+  }
+}
+
+function captureJavaStack(direction, boundarySymbol, requestedLimit = JAVA_STACK_LIMIT) {
   const out = [];
   try {
-    if (Java.vm.tryGetEnv() === null) return out;
-    const frames = Java.use('java.lang.Thread').currentThread().getStackTrace();
-    for (let i = 0; i < frames.length && out.length < 16; i++) {
-      const c = String(frames[i].getClassName());
-      if (c === 'java.lang.Thread' || c.startsWith('re.tool.')) continue;
-      out.push({ c, s: str(frames[i]).slice(0, 240) });
+    if (!Java || !Java.available || Java.vm.tryGetEnv() === null) return out;
+    const boundaryDot = str(boundarySymbol, '').lastIndexOf('.');
+    const boundaryClass = boundaryDot > 0 ? boundarySymbol.slice(0, boundaryDot) : '';
+    const boundaryMethod = boundaryDot > 0 ? boundarySymbol.slice(boundaryDot + 1) : '';
+    let rawFrames = [];
+    let source = 'thread-stack';
+
+    // Frida's ART-aware backtrace exposes DEX origin, method, source file and
+    // line. Thread.getStackTrace() only exposes StackTraceElement and loses DEX
+    // ownership, which made app methods indistinguishable from framework wrappers.
+    try {
+      if (typeof Java.backtrace === 'function') {
+        const trace = Java.backtrace({ limit: Math.max(8, Math.min(JAVA_STACK_LIMIT, requestedLimit)) });
+        if (trace && Array.isArray(trace.frames) && trace.frames.length) {
+          source = 'frida-java-backtrace';
+          rawFrames = trace.frames.map(f => ({
+            c: str(f.className, '').slice(0, 256), m: str(f.methodName, '').slice(0, 160),
+            f: str(f.fileName, '').slice(0, 256), l: Number(f.lineNumber),
+            o: str(f.origin, '').slice(0, 768), signature: str(f.signature, '').slice(0, 1024)
+          }));
+        }
+      }
+    } catch (e) { /* Older bridge/runtime: use StackTraceElement fallback. */ }
+
+    if (!rawFrames.length) {
+      const elements = Java.use('java.lang.Thread').currentThread().getStackTrace();
+      for (let i = 0; i < elements.length && rawFrames.length < Math.max(8, Math.min(JAVA_STACK_LIMIT, requestedLimit)); i++) {
+        const element = elements[i];
+        let c = '', method = '', file = '', line = -1;
+        try { c = String(element.getClassName()); } catch (e) {}
+        try { method = String(element.getMethodName()); } catch (e) {}
+        try { file = String(element.getFileName() || ''); } catch (e) {}
+        try { line = Number(element.getLineNumber()); } catch (e) {}
+        rawFrames.push({ c, m: method, f: file, l: line, o: '', signature: '',
+          s: str(element).slice(0, 240) });
+      }
     }
+
+    for (const raw of rawFrames) {
+      if (shouldSkipJavaFrame(raw, boundaryClass, boundaryMethod)) continue;
+      const classification = classifyJavaFrame(raw.c, raw.o, source);
+      const frame = {
+        c: raw.c,
+        m: raw.m,
+        f: raw.f,
+        l: Number.isFinite(raw.l) ? raw.l : -1,
+        o: raw.o,
+        signature: raw.signature,
+        role: classification.role,
+        confidence: classification.confidence,
+        source,
+        primary: false,
+        reason: '',
+        s: (source === 'thread-stack' && raw.s) ? raw.s : formatJavaFrame(raw)
+      };
+      out.push(frame);
+      if (out.length >= JAVA_STACK_LIMIT) break;
+    }
+    choosePrimaryApplicationFrame(out, direction);
   } catch (e) { /* Java stack unavailable on this TLS implementation */ }
   return out;
+}
+
+function appFramesFromStack(stack) {
+  return (Array.isArray(stack) ? stack : [])
+    .filter(frame => frame && (frame.role === 'application' || frame.role === 'application-candidate'))
+    .slice(0, 8)
+    .map(frame => ({
+      c: str(frame.c).slice(0, 256), m: str(frame.m).slice(0, 160),
+      f: str(frame.f).slice(0, 256), l: Number.isFinite(frame.l) ? frame.l : -1,
+      o: str(frame.o).slice(0, 768), signature: str(frame.signature).slice(0, 1024),
+      role: frame.role, confidence: frame.confidence, source: frame.source
+    }));
+}
+
+function pruneAsyncTaskOrigins(st, timestamp = now()) {
+  if (!st.asyncTaskOrigins || !st.asyncTaskQueue) return;
+  while (st.asyncTaskQueue.length) {
+    const first = st.asyncTaskQueue[0];
+    if (st.asyncTaskQueue.length <= ASYNC_TASK_ORIGIN_LIMIT && timestamp - first.at <= ASYNC_TASK_ORIGIN_TTL_MS) break;
+    st.asyncTaskQueue.shift();
+    try {
+      const current = st.asyncTaskOrigins.get(first.task);
+      if (current !== null && current !== undefined && String(current) === first.serialized) {
+        st.asyncTaskOrigins.remove(first.task);
+      }
+    } catch (e) { /* task/class loader may already be gone */ }
+  }
+}
+
+function runnableClassDescriptor(task) {
+  try {
+    const classObject = task.getClass();
+    const className = str(classObject.getName(), '').slice(0, 256);
+    const loader = classObject.getClassLoader();
+    const loaderKey = loader === null || loader === undefined ? 'boot' : str(loader.toString(), 'loader').slice(0, 256);
+    return { className, loader, key: className + '|' + loaderKey };
+  } catch (e) {
+    const className = str(task && task.$className, '').slice(0, 256);
+    return { className, loader: null, key: className + '|default' };
+  }
+}
+
+function installRunnableRunHook(st, task) {
+  if (!st.active || !task || st.asyncRunClasses.size >= ASYNC_RUN_HOOK_CLASS_LIMIT) return;
+  const descriptor = runnableClassDescriptor(task);
+  const className = descriptor.className;
+  const classKey = descriptor.key;
+  if (!className || st.asyncRunClasses.has(classKey) || className.startsWith('re.tool.')) return;
+  st.asyncRunClasses.add(classKey);
+  try {
+    let RunnableClass = null;
+    try {
+      RunnableClass = descriptor.loader !== null && descriptor.loader !== undefined
+        ? Java.ClassFactory.get(descriptor.loader).use(className)
+        : Java.use(className);
+    } catch (e) { RunnableClass = Java.use(className); }
+    const method = RunnableClass.run;
+    if (!method || !Array.isArray(method.overloads)) return;
+    const overload = method.overloads.find(candidate => candidate.argumentTypes.length === 0);
+    if (!overload) return;
+    const previous = overload.implementation;
+    const replacement = function () {
+      const thread = currentThreadId();
+      const previousContext = st.asyncActiveOrigins.get(thread) || null;
+      let installedContext = false;
+      try {
+        const packed = st.asyncTaskOrigins ? st.asyncTaskOrigins.remove(this) : null;
+        if (packed !== null && packed !== undefined) {
+          const serialized = String(packed);
+          const queueIndex = st.asyncTaskQueue.findIndex(item => item.serialized === serialized);
+          if (queueIndex >= 0) st.asyncTaskQueue.splice(queueIndex, 1);
+          try {
+            const record = JSON.parse(serialized);
+            if (record && Array.isArray(record.frames) && record.frames.length) {
+              st.asyncActiveOrigins.set(thread, record);
+              installedContext = true;
+            }
+          } catch (e) { /* malformed/stale correlation is ignored */ }
+        }
+      } catch (e) { /* identity map can fail for a torn-down class loader */ }
+      try {
+        return previous ? previous.apply(this, arguments) : overload.call(this, ...arguments);
+      } finally {
+        if (installedContext) {
+          if (st.active && previousContext) st.asyncActiveOrigins.set(thread, previousContext);
+          else st.asyncActiveOrigins.delete(thread);
+        }
+      }
+    };
+    overload.implementation = replacement;
+    st.asyncRunHooks.push({ overload, previous, replacement, className, classKey });
+  } catch (e) {
+    diag('async Runnable.run hook skipped ' + className + ': ' + str(e));
+  }
+}
+
+function installExecutorCorrelation(st) {
+  if (!st || !st.active || st.asyncExecutorHook) return;
+  try {
+    Java.performNow(() => {
+      if (!st.active || st.asyncExecutorHook) return;
+      const ThreadPoolExecutor = Java.use('java.util.concurrent.ThreadPoolExecutor');
+      const overload = ThreadPoolExecutor.execute.overload('java.lang.Runnable');
+      const previous = overload.implementation;
+      const replacement = function (task) {
+        if (st.active && task !== null && task !== undefined && st.asyncTaskOrigins) {
+          try {
+            const captureTime = now();
+            if (captureTime - st.asyncCaptureStart >= 1000) {
+              st.asyncCaptureStart = captureTime;
+              st.asyncCaptureCount = 0;
+            }
+            // Executor submission can be extremely hot in UI-heavy apps. Bound stack
+            // sampling separately from TLS event capture so instrumentation stays predictable.
+            if (st.asyncCaptureCount >= ASYNC_STACK_CAPTURE_LIMIT_PER_SECOND) {
+              return previous ? previous.call(this, task) : overload.call(this, task);
+            }
+            st.asyncCaptureCount++;
+            // Capture the submitting call chain before the executor switches threads.
+            // Only app-Dex frames are retained; generic framework scheduling noise is not.
+            const submittingStack = captureJavaStack('write', 'java.util.concurrent.ThreadPoolExecutor.execute', 28);
+            const frames = appFramesFromStack(submittingStack);
+            if (frames.length) {
+              const primary = submittingStack.find(frame => frame.primary &&
+                (frame.role === 'application' || frame.role === 'application-candidate'));
+              const record = {
+                at: now(),
+                executor: 'java.util.concurrent.ThreadPoolExecutor',
+                runnable: runnableClassDescriptor(task).className,
+                frames,
+                primary: primary ? {
+                  c: primary.c, m: primary.m, f: primary.f, l: primary.l,
+                  o: primary.o, signature: primary.signature, role: primary.role,
+                  confidence: primary.confidence, source: primary.source
+                } : frames[0]
+              };
+              const serialized = JSON.stringify(record);
+              st.asyncTaskOrigins.put(task, serialized);
+              st.asyncTaskQueue.push({ task, serialized, at: record.at });
+              pruneAsyncTaskOrigins(st, record.at);
+              installRunnableRunHook(st, task);
+            }
+          } catch (e) { /* executor monitoring must never affect task submission */ }
+        }
+        return previous ? previous.call(this, task) : overload.call(this, task);
+      };
+      overload.implementation = replacement;
+      st.asyncExecutorHook = { overload, previous, replacement };
+      diag('TLS async-origin correlation: ThreadPoolExecutor.execute + Runnable.run enabled');
+    });
+  } catch (e) {
+    diag('TLS async-origin correlation unavailable: ' + str(e));
+  }
+}
+
+function attachAsyncOrigin(st, stack, direction, thread) {
+  const record = st && st.asyncActiveOrigins ? st.asyncActiveOrigins.get(thread) : null;
+  if (!record || !Array.isArray(record.frames) || !record.frames.length) return stack;
+  const output = Array.isArray(stack) ? stack : [];
+  const related = record.frames.filter(frame => frame && frame.c && frame.m);
+  if (!related.length) return output;
+  const logicalPrimary = record.primary || related[0];
+  if (direction === 'write') {
+    // A worker's immediate TLS caller is often OkHttp/Conscrypt. The exact Runnable
+    // identity connects this task to the app method that submitted it, which is the
+    // better logical send origin. Keep all synchronous frames, but demote their heuristic.
+    for (const frame of output) frame.primary = false;
+  }
+  let logicalPrimaryAssigned = false;
+  for (const frame of related) {
+    const isLogicalPrimary = direction === 'write' && !logicalPrimaryAssigned &&
+      frame.c === logicalPrimary.c && frame.m === logicalPrimary.m;
+    if (isLogicalPrimary) logicalPrimaryAssigned = true;
+    output.push({
+      c: frame.c, m: frame.m, f: frame.f, l: frame.l, o: frame.o,
+      s: formatJavaFrame(frame), signature: frame.signature, role: 'application-origin',
+      confidence: str(frame.confidence, 'low'),
+      source: 'executor-runnable-correlation', primary: isLogicalPrimary,
+      reason: 'Correlated to the exact Runnable by Java object identity: this app-Dex call chain submitted the task currently performing TLS I/O.'
+    });
+  }
+  return output;
+}
+
+function stopExecutorCorrelation(st) {
+  if (!st) return;
+  const hooks = Array.isArray(st.asyncRunHooks) ? st.asyncRunHooks : [];
+  for (const hook of hooks) {
+    try { if (hook.overload.implementation === hook.replacement) hook.overload.implementation = hook.previous || null; }
+    catch (e) { /* class loader may already be gone */ }
+  }
+  st.asyncRunHooks = [];
+  if (st.asyncExecutorHook) {
+    try {
+      const hook = st.asyncExecutorHook;
+      if (hook.overload.implementation === hook.replacement) hook.overload.implementation = hook.previous || null;
+    } catch (e) { /* runtime may already be shutting down */ }
+    st.asyncExecutorHook = null;
+  }
+  st.asyncRunClasses.clear();
+  st.asyncActiveOrigins.clear();
+  st.asyncTaskQueue.length = 0;
+  if (st.asyncTaskOrigins) {
+    try { st.asyncTaskOrigins.clear(); } catch (e) { /* ignore */ }
+    st.asyncTaskOrigins = null;
+  }
 }
 
 function makeModuleMeta(mod) {
@@ -299,34 +641,22 @@ function observedStack(info) {
   const symbol = str(info.symbol, 'TLS API');
   const dot = symbol.lastIndexOf('.');
   const boundaryClass = dot > 0 ? symbol.slice(0, dot) : str(info.module, 'native TLS');
-  const boundary = { c: boundaryClass, s: 'TLS ' + info.direction + ' ' + symbol };
+  const boundaryMethod = dot > 0 ? symbol.slice(dot + 1) : symbol;
+  const boundary = { c: boundaryClass, m: boundaryMethod, s: 'TLS ' + info.direction + ' ' + symbol,
+    role: 'boundary', confidence: 'high', primary: false };
   const out = [boundary];
   for (const frame of Array.isArray(info.stack) ? info.stack : []) {
     if (!frame || typeof frame.s !== 'string') continue;
-    if (out.length >= 17) break;
-    if (frame.s !== boundary.s) out.push({ c: str(frame.c), s: frame.s.slice(0, 240) });
+    if (out.length >= STACK_OUTPUT_LIMIT + 1) break;
+    if (frame.s === boundary.s || (frame.c === boundaryClass && frame.m === boundaryMethod)) continue;
+    out.push({
+      c: str(frame.c).slice(0, 256), s: frame.s.slice(0, 320), m: str(frame.m).slice(0, 160), f: str(frame.f).slice(0, 256),
+      l: Number.isFinite(frame.l) ? frame.l : -1, o: str(frame.o).slice(0, 768), signature: str(frame.signature).slice(0, 1024),
+      role: str(frame.role, 'unknown'), confidence: str(frame.confidence, 'low'),
+      source: str(frame.source), primary: frame.primary === true, reason: str(frame.reason).slice(0, 384)
+    });
   }
   return out;
-}
-
-function scheduleProtocolInvalidation(st, reason) {
-  if (!st) return;
-  if (st.http2Queue) st.http2Queue.length = 0;
-  st.protocolInvalidationReason = reason;
-  if (st.protocolInvalidationScheduled) return;
-  st.protocolInvalidationScheduled = true;
-  // Queue invalidation work outside Interceptor callbacks. It walks decoder
-  // state and emits diagnostics, so it must not extend a native TLS callback.
-  setImmediate(() => {
-    st.protocolInvalidationScheduled = false;
-    if (!st.active) return;
-    const why = st.protocolInvalidationReason || 'protocol capture gap';
-    st.protocolInvalidationReason = '';
-    try { if (st.http2Decoder) st.http2Decoder.invalidateAll(why); }
-    catch (e) { diag('HTTP/2 state invalidation failed: ' + str(e)); }
-    try { if (st.webSocketDecoder) st.webSocketDecoder.reset(); }
-    catch (e) { diag('WebSocket state invalidation failed: ' + str(e)); }
-  });
 }
 
 function allowEvent(st) {
@@ -348,60 +678,18 @@ function allowEvent(st) {
   if (st.rateCount >= MAX_EVENTS_PER_SECOND) {
     st.rateDropped++;
     // Missing a TLS plaintext chunk invalidates incremental HTTP/2 framing/HPACK.
-    scheduleProtocolInvalidation(st, 'TLS monitor event rate limit dropped a plaintext chunk');
+    if (st.http2Decoder) st.http2Decoder.reset();
+    if (st.webSocketDecoder) st.webSocketDecoder.reset();
+    if (st.http2Queue) st.http2Queue.length = 0;
     return false;
   }
   st.rateCount++;
   return true;
 }
 
-// Decode Content-Encoding after the HTTP/2 stream has reached END_STREAM.
-// This helper is called only from the deferred protocol queue, never from a
-// native TLS interceptor callback. Java's GZIPInputStream is available on the
-// Android runtime and avoids adding a Node-only zlib dependency to the GumJS bundle.
-function gunzipWithJava(bytes, maxOutputBytes) {
-  if (!Java.available) throw new Error('Java runtime unavailable for GZIP decompression');
-  const limit = Math.max(0, Math.min(256 * 1024, Number(maxOutputBytes) || 0));
-  let decoded = null;
-  Java.performNow(() => {
-    const ByteArrayInputStream = Java.use('java.io.ByteArrayInputStream');
-    const GZIPInputStream = Java.use('java.util.zip.GZIPInputStream');
-    const ByteArrayOutputStream = Java.use('java.io.ByteArrayOutputStream');
-    let input = null, gzip = null, output = null;
-    try {
-      const signed = new Array(bytes.length);
-      for (let i = 0; i < bytes.length; i++) signed[i] = bytes[i] > 127 ? bytes[i] - 256 : bytes[i];
-      input = ByteArrayInputStream.$new(Java.array('byte', signed));
-      gzip = GZIPInputStream.$new(input);
-      output = ByteArrayOutputStream.$new(Math.min(limit, 8192));
-      const buffer = Java.array('byte', new Array(8192).fill(0));
-      const read = gzip.read.overload('[B', 'int', 'int');
-      const write = output.write.overload('[B', 'int', 'int');
-      for (;;) {
-        const count = read.call(gzip, buffer, 0, buffer.length);
-        if (count < 0) break;
-        if (count === 0) continue;
-        const nextSize = output.size() + count;
-        if (nextSize > limit) throw new Error('GZIP output exceeds ' + limit + ' byte limit');
-        write.call(output, buffer, 0, count);
-      }
-      const javaResult = output.toByteArray();
-      decoded = new Uint8Array(javaResult.length);
-      for (let i = 0; i < javaResult.length; i++) decoded[i] = Number(javaResult[i]) & 0xff;
-    } finally {
-      try { if (gzip !== null) gzip.close(); } catch (e) { /* ignore close failure */ }
-      try { if (input !== null) input.close(); } catch (e) { /* ignore close failure */ }
-      try { if (output !== null) output.close(); } catch (e) { /* ignore close failure */ }
-    }
-  });
-  if (!(decoded instanceof Uint8Array)) throw new Error('GZIP decompression returned no output');
-  return decoded;
-}
-
 function makeEvent(st, info, reserved = false) {
   if (!st.active || (!reserved && !allowEvent(st))) return;
   const meta = info.meta || { fd: -1, host: '', version: '', cipher: '' };
-  const capturedAt = now();
   const parts = [
     'TLS', info.direction,
     info.symbol,
@@ -410,7 +698,7 @@ function makeEvent(st, info, reserved = false) {
     'captured=' + info.bytes.length,
     'ssl=' + info.sslKey,
     'module=' + info.module,
-    'time_ms=' + capturedAt,
+    'time_ms=' + now(),
     'tid=' + (info.threadId === undefined ? -1 : info.threadId)
   ];
   if (meta.host) parts.push('sni=' + meta.host);
@@ -437,7 +725,9 @@ function makeEvent(st, info, reserved = false) {
   // the native TLS interceptor callback. Queue entries own bounded JS snapshots.
   if (!info.failed && info.bytes && info.length > 0 && st.http2Decoder) {
     if (st.http2Queue.length >= 128) {
-      scheduleProtocolInvalidation(st, 'protocol decoder queue overflow dropped queued TLS chunks');
+      st.http2Queue.length = 0;
+      st.http2Decoder.reset();
+      if (st.webSocketDecoder) st.webSocketDecoder.reset();
       try {
         st.onEvent({ text: 'Protocol decoder queue overflow',
           preview: 'Protocol decoding fell behind TLS capture. HTTP/2/HPACK and WebSocket framing state were reset to avoid emitting misleading messages.', stack: [] });
@@ -450,7 +740,6 @@ function makeEvent(st, info, reserved = false) {
       direction: info.direction,
       bytes: info.bytes.slice(),
       totalLength: info.length,
-      timeMs: capturedAt,
       stack
     });
     if (!st.http2Scheduled) {
@@ -462,20 +751,13 @@ function makeEvent(st, info, reserved = false) {
 
 function drainHttp2Queue(st) {
   if (!st || !st.active) return;
-  if (st.protocolInvalidationScheduled) {
-    setImmediate(() => drainHttp2Queue(st));
-    return;
-  }
   let count = 0;
   while (st.http2Queue.length && count < 16) {
     const item = st.http2Queue.shift();
     try { st.http2Decoder.feed(item); }
     catch (e) { diag('HTTP/2 decoder callback failed: ' + str(e)); }
-    // HTTP/1.1 WebSocket Upgrade is connection-scoped. HTTP/2 WebSocket DATA
-    // is routed by Http2Decoder per stream and is never fed as raw TLS bytes.
-    try {
-      if (!st.http2Decoder.isHttp2(item)) st.webSocketDecoder.feed(item);
-    } catch (e) { diag('WebSocket decoder callback failed: ' + str(e)); }
+    try { st.webSocketDecoder.feed(item); }
+    catch (e) { diag('WebSocket decoder callback failed: ' + str(e)); }
     count++;
   }
   if (st.http2Queue.length) setImmediate(() => drainHttp2Queue(st));
@@ -516,7 +798,8 @@ function installClassicApi(st, mod, metaFns, symbol, direction, extended, transp
         }
         this._d2_requested = (extended || lengthIsSizeT) ? sizeTArg(args[2]) : boundedInt(args[2]);
         this._d2_ptr = args[1];
-        this._d2_stack = this._d2_captureAllowed ? captureNativeStack(this.context) : [];
+        this._d2_stack = this._d2_captureAllowed
+          ? attachAsyncOrigin(st, captureNativeStack(this.context), direction, this._d2_thread) : [];
         // A write buffer belongs to the caller. Snapshot it before the native call;
         // reading it later in onLeave would depend on the caller's buffer lifetime.
         this._d2_writeBytes = direction === 'write' && this._d2_captureAllowed ? copyBytes(this._d2_ptr, this._d2_requested) : null;
@@ -842,7 +1125,14 @@ function installJavaTlsOverload(st, className, methodName, ov, cfg) {
     const offset = cfg.offsetIndex !== undefined ? javaLongToNumber(args[cfg.offsetIndex]) : 0;
     const array = cfg.arrayIndex !== undefined ? args[cfg.arrayIndex] : null;
     const address = cfg.pointerIndex !== undefined ? nativePtrFromJavaLong(args[cfg.pointerIndex]) : null;
-    const stack = captureAllowed ? captureJavaStack() : [];
+    let stack = [];
+    if (captureAllowed) {
+      const activeOrigin = st.asyncActiveOrigins.get(thread);
+      const reservedOriginFrames = activeOrigin && Array.isArray(activeOrigin.frames)
+        ? Math.min(8, activeOrigin.frames.length) : 0;
+      const syncLimit = Math.max(16, JAVA_STACK_LIMIT - reservedOriginFrames);
+      stack = attachAsyncOrigin(st, captureJavaStack(cfg.direction, className + '.' + methodName, syncLimit), cfg.direction, thread);
+    }
     const before = cfg.direction === 'write' && captureAllowed
       ? (cfg.kind === 'array' ? copyJavaBytes(array, offset, requested) : copyBytes(address, requested))
       : null;
@@ -978,6 +1268,14 @@ export function startTlsMonitor(onEvent) {
     hookedModules: 0,
     javaHooks: 0,
     javaHooksList: [],
+    asyncTaskOrigins: null,
+    asyncTaskQueue: [],
+    asyncRunClasses: new Set(),
+    asyncRunHooks: [],
+    asyncExecutorHook: null,
+    asyncCaptureStart: now(),
+    asyncCaptureCount: 0,
+    asyncActiveOrigins: new Map(),
     observer: null,
     pollTimer: null,
     rateStart: now(),
@@ -986,22 +1284,13 @@ export function startTlsMonitor(onEvent) {
     http2Decoder: null,
     webSocketDecoder: null,
     http2Queue: [],
-    http2Scheduled: false,
-    protocolInvalidationScheduled: false,
-    protocolInvalidationReason: ''
+    http2Scheduled: false
   };
-  st.webSocketDecoder = new WebSocketDecoder(event => {
-    if (st.active) st.onEvent(event);
-  });
   st.http2Decoder = new Http2Decoder(event => {
     if (st.active) st.onEvent(event);
-  }, {
-    onWebSocketData: meta => st.webSocketDecoder && st.webSocketDecoder.feedTunnel(meta),
-    onWebSocketClose: meta => st.webSocketDecoder && st.webSocketDecoder.closeTunnel(meta),
-    decompressBody: (bytes, coding, maxOutputBytes) => {
-      if (coding !== 'gzip') throw new Error('unsupported content-coding ' + coding);
-      return gunzipWithJava(bytes, maxOutputBytes);
-    }
+  });
+  st.webSocketDecoder = new WebSocketDecoder(event => {
+    if (st.active) st.onEvent(event);
   });
   state = st;
   // Install existing-module hooks before enabling asynchronous discovery.
@@ -1037,6 +1326,13 @@ export function startTlsMonitor(onEvent) {
   // symbols. Install its Java boundary hooks even when other TLS libraries are present;
   // shared session/thread nesting avoids duplicate events on native calls underneath.
   installConscryptFallback(st);
+  try {
+    Java.performNow(() => {
+      const IdentityHashMap = Java.use('java.util.IdentityHashMap');
+      st.asyncTaskOrigins = IdentityHashMap.$new();
+    });
+    installExecutorCorrelation(st);
+  } catch (e) { diag('TLS async-origin map unavailable: ' + str(e)); }
   return stats();
 }
 
@@ -1048,7 +1344,9 @@ export function stats() {
     nativeHooks: st.hookCount,
     javaHooks: st.javaHooks,
     modules: st.hookedModules,
-    moduleObserver: st.observer !== null
+    moduleObserver: st.observer !== null,
+    asyncOrigin: !!st.asyncExecutorHook,
+    asyncRunnableHooks: st.asyncRunHooks.length
   };
 }
 
@@ -1075,6 +1373,7 @@ export function stopTlsMonitor() {
   st.depth.clear();
   st.javaCallKeys.clear();
   st.metaHints.clear();
+  stopExecutorCorrelation(st);
   stopConscrypt(st);
   try { Interceptor.flush(); } catch (e) { /* ignore */ }
   state = null;

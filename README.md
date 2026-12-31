@@ -9,7 +9,7 @@ no frida-server, no gadget) and a floating toggle opens a menu on top of the run
 | **Patches / Hooks / Trackers** | Everything registered from the class windows, editable in place. |
 | **Dumper** | Scans process memory for DEX images and dumps them (also to Downloads). |
 | **Recorder** | Hooks the methods of loaded classes under a package prefix and logs calls; tap a line to open the class. |
-| **Monitor** | Live traffic explorer: outbound requests/messages in green, inbound responses/messages in red. Tap an item for the observed Java/native call sequence, decoded protocol layers and payload. Supports bounded TLS plaintext capture, HTTP/2/HPACK, WebSocket, Engine.IO and Socket.IO events, heartbeat/ACK timing, mid-session WebSocket recognition by strict protocol signature, protocol filters, search, auto-scroll control and raw TLS events. |
+| **Monitor** | Application-traffic list: outbound requests/messages in green, inbound responses/messages in red. Tap an item to see the likely application-Dex method, the app call sequence, and decoded headers/payload; TLS, framework and library wrappers are separated into the full stack. Conscrypt uses Frida Java backtrace metadata (class, method, DEX origin, source file/line), separates transport/library wrappers, and correlates app-Dex send origins across ThreadPoolExecutor tasks by exact Runnable identity; the full stack remains available for review. |
 | **Script** | Run Frida JS (`Java`, `Interceptor`, `Memory` ...) in the app. |
 | **Settings** | Font scale, opacity, theme, log cap, Downloads publishing, native crash reports, log export. |
 
@@ -25,10 +25,9 @@ agent/        Frida agent (ES modules, bundled with esbuild into one script embe
   hooks.js      one state machine for patch / hook / track / record on method overloads
   reflect.js    class-loader aware class lookup, member tables, field access
   features.js   dex dumper, recorder, TLS/URL monitor, crash capture, Downloads publishing
-  tls-monitor.js native TLS API hooks, module discovery, bounded payload capture and Conscrypt fallback
+  tls-monitor.js native TLS API hooks, module discovery, bounded payload capture, Conscrypt fallback and app-method attribution
   http2-monitor.js incremental HTTP/2 framing, HPACK/Huffman, per-direction connection and stream state
-  websocket-monitor.js incremental RFC 6455 frame parsing, strict mid-session recognition, unmasking and message reassembly
-  socketio-monitor.js Engine.IO / Socket.IO default packet parsing, ACK/heartbeat correlation and binary attachment tracking
+  websocket-monitor.js incremental RFC 6455 frame parsing, unmasking and message reassembly
   overlay.js    SurfaceView host, touch + soft keyboard bridge
   util.js       message sanitising, handle table, main-thread dispatch, value coercion
 native/       CMake builds libtool.so: main (JNI_OnLoad + GumJS thread), renderer (EGL + ImGui thread),
@@ -83,7 +82,7 @@ public Downloads folder (`libtool_diag.log`, `libtool_crash_*.txt`, `libtool_cla
 ```bash
 npm ci
 npm run lint            # eslint (no-undef etc.) over agent/ and tests/js/
-npm test                # agent scenarios + boot checks + HTTP/2/HPACK, WebSocket and Socket.IO fixtures
+npm test                # agent scenarios + boot checks + HTTP/2/HPACK and WebSocket fixtures
 python3 tests/tools/test_inject.py
 # native end-to-end UI test: needs deps/imgui (v1.90.9), deps/json/nlohmann/json.hpp, a JDK for jni.h
 bash tests/native/run.sh            # ASan + UBSan   (SAN=thread for ThreadSanitizer)
@@ -101,10 +100,8 @@ widgets through ImGui's test-engine hooks and checking the JSON that reaches the
   plus known Conscrypt `NativeCrypto` direct/heap/byte-array entry points. It cannot promise visibility
   into custom TLS implementations, hidden/stripped ABIs, QUIC/HTTP3, kernel traffic, or stacks that
   bypass these entry points. `URL.openConnection` is connection metadata, not HTTP payload capture.
-  HTTP/2/HPACK, WebSocket framing and the default Engine.IO / Socket.IO packet format are decoded where recognized. Mid-session WebSocket recovery is intentionally conservative: without the HTTP Upgrade, a strict RFC 6455 text-frame check plus a valid Socket.IO EVENT or Engine.IO OPEN signature is required; isolated heartbeat bytes are not enough. The Engine.IO version is not inferred when its handshake was not captured. Custom Socket.IO parsers, full binary attachment reconstruction, WebSocket extensions such as permessage-deflate, Brotli, HTTP/1.1 request/response bodies, QUIC/HTTP3 and application-level encryption remain unsupported. GZIP bodies are decompressed on Android with a 256 KiB output cap. Java Conscrypt stacks show Java caller frames; native TLS stacks show native symbols only. See [docs/TLS-MONITOR.md](docs/TLS-MONITOR.md) for capture semantics, limits and interpretation.
+  HTTP/2/HPACK and WebSocket frame boundaries are decoded incrementally where recognized; GZIP/Brotli bodies are identified but not decompressed, and Engine.IO/Socket.IO parsing is not yet implemented. Java Conscrypt stacks use Frida's ART-aware backtrace to show method names and APK/DEX origin. The monitor also correlates `ThreadPoolExecutor` work by exact Runnable identity, so asynchronous sends can show the app-Dex method that submitted the task; native TLS stacks retain native frames and receive the same logical-origin annotation when a Java executor context is active. The request submitter is never mislabeled as the receive callback, and custom executors/other async mechanisms remain uncorrelated. See [docs/TLS-MONITOR.md](docs/TLS-MONITOR.md) for capture semantics, limits and interpretation.
 * ImGui has no touch-drag scrolling: long lists scroll with their (enlarged) scrollbar.
 * Only Latin glyphs are loaded; other scripts in class names / strings show as `?`.
 * Field patch / watch work on static primitive and `String` fields only.
 * The Recorder is capped (300 classes / 3000 methods) and refuses scopes shorter than 3 characters.
-
-Network Monitor renders UTF-8 text (including Persian/Arabic and emoji) through Android `StaticLayout` on the EGL thread; the original UTF-8 bytes remain the source for filtering and Copy text.

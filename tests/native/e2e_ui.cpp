@@ -40,14 +40,6 @@ void ANativeWindow_release(ANativeWindow*) { g_released++; }
 void glViewport(int, int, int, int) {}
 void glClearColor(float, float, float, float) {}
 void glClear(unsigned) {}
-static GLuint g_fakeTexture = 1;
-void glGenTextures(GLsizei count, GLuint* out) { for (GLsizei i = 0; i < count; ++i) out[i] = g_fakeTexture++; }
-void glDeleteTextures(GLsizei, const GLuint*) {}
-void glBindTexture(GLenum, GLuint) {}
-void glTexParameteri(GLenum, GLenum, GLint) {}
-void glPixelStorei(GLenum, GLint) {}
-void glTexImage2D(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) {}
-GLenum glGetError(void) { return GL_NO_ERROR; }
 }
 
 bool ImGui_ImplOpenGL3_Init(const char*) { return true; }
@@ -469,29 +461,35 @@ static void scenarioLogsAndTabs() {
   tap("Monitor"); settle();
   agentSays(json{{"t", "log"}, {"ch", "network"}, {"direction", "send"}, {"protocol", "HTTP/2"},
                  {"text", "[SEND] HTTP/2 GET /index [api.example.test]"}, {"preview", "GET /index HTTP/2"},
-                 {"stack", {{{"c", "okhttp3.Call"}, {"s", "okhttp3.Call.execute(Call.java:1)"}}}}});
+                 {"stack", json::array({
+                   json{{"c", "com.example.api.MessageSender"}, {"m", "buildRequest"},
+                     {"s", "com.example.api.MessageSender.buildRequest(MessageSender.kt:28)"}, {"role", "application"},
+                     {"confidence", "medium"}, {"primary", false}, {"f", "MessageSender.kt"}, {"l", 28},
+                     {"o", "/data/app/com.example/base.apk"}, {"source", "frida-java-backtrace"}},
+                   json{{"c", "com.example.api.MessageSender"}, {"m", "sendMessage"},
+                     {"s", "com.example.api.MessageSender.sendMessage(MessageSender.kt:41)"}, {"role", "application-origin"},
+                     {"confidence", "high"}, {"primary", true}, {"f", "MessageSender.kt"}, {"l", 41},
+                     {"o", "/data/app/com.example/base.apk"}, {"signature", "Lcom/example/api/MessageSender;,sendMessage,()V"},
+                     {"source", "executor-runnable-correlation"}, {"reason", "Correlated to the exact Runnable by Java object identity."}}})}});
   agentSays(json{{"t", "log"}, {"ch", "network"}, {"direction", "receive"}, {"protocol", "HTTP/2"},
                  {"text", "[RECEIVE] HTTP/2 200 GET /index [api.example.test]"}, {"preview", ":status: 200"},
-                 {"stack", {{{"c", "okhttp3.Call"}, {"s", "okhttp3.Call.execute(Call.java:2)"}}}}});
+                 {"stack", json::array({json{{"c", "com.example.api.MessageHandler"}, {"m", "onResponse"},
+                   {"s", "com.example.api.MessageHandler.onResponse(MessageHandler.kt:52)"}, {"role", "application"},
+                   {"confidence", "high"}, {"primary", true}, {"f", "MessageHandler.kt"}, {"l", 52},
+                   {"o", "/data/app/com.example/base.apk"}, {"signature", "Lcom/example/api/MessageHandler;,onResponse,()V"}, {"source", "frida-java-backtrace"}, {"reason", "Application callback name matches a receive method."}}})}});
   CHECK(hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
   CHECK(hasItem("[RECEIVE] HTTP/2 200 GET /index [api.example.test]"));
-  agentSays(json{{"t", "log"}, {"ch", "network"}, {"direction", "receive"}, {"protocol", "Socket.IO"},
-                 {"text", "[RECEIVE] Socket.IO EVENT /game · update [wss.example.test]"}, {"preview", "event=update"}});
-  CHECK(hasItem("[RECEIVE] Socket.IO EVENT /game · update [wss.example.test]"));
-  tap("Socket.IO"); settle();
-  CHECK(hasItem("[RECEIVE] Socket.IO EVENT /game · update [wss.example.test]"));
-  CHECK(!hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
-  tap("All"); settle();
-  CHECK(hasItem("[SEND] HTTP/2 GET /index [api.example.test]"));
   tap("[SEND] HTTP/2 GET /index [api.example.test]"); settle();
   // TextDisabled headings are draw-only and have no ImGui item ID. Verify the
   // details window through its real controls and the selectable captured stack frame.
   CHECK(hasItem("Copy text"));
-  CHECK(hasItem("okhttp3.Call.execute(Call.java:1)"));
+  CHECK(hasItem("com.example.api.MessageSender.sendMessage"));
   clearSent();
   tap("Copy text");
   CHECK(waitSent("clip"));
   CHECK(jx::str(lastSent("clip"), "text").find("GET /index") != std::string::npos);
+  CHECK(jx::str(lastSent("clip"), "text").find("com.example.api.MessageSender.sendMessage") != std::string::npos);
+  CHECK(jx::str(lastSent("clip"), "text").find("executor-runnable-correlation") != std::string::npos);
   tap("Close"); settle();
 
   tap("Show raw TLS / protocol events"); settle();
@@ -500,6 +498,8 @@ static void scenarioLogsAndTabs() {
   tap("TLS write fd=3 len=19"); settle();
   clearSent(); tap("Copy text"); CHECK(waitSent("clip"));
   CHECK(jx::str(lastSent("clip"), "text").find("GET /index") != std::string::npos);
+  CHECK(jx::str(lastSent("clip"), "text").find("com.example.api.MessageSender.sendMessage") != std::string::npos);
+  CHECK(jx::str(lastSent("clip"), "text").find("base.apk") != std::string::npos);
   tap("Close"); settle();
 
   tap("Script"); settle();
@@ -615,7 +615,6 @@ static void scenarioLifecycle() {
 }
 
 int main() {
-  static_assert(sizeof(ImWchar) >= 4, "native UI tests must compile with IMGUI_USE_WCHAR32");
   sh("rm -rf " + g_testDir + " && mkdir -p " + g_testDir);
   createContext(1.0f);                                       // as renderMain would; lets us enable the item hooks first
   g_igui->TestEngineHookItems = true;

@@ -56,7 +56,11 @@ struct MethodInfo {
 struct FieldInfo { std::string n, ln, mods, t, v, key; bool st = false; };
 struct CtorInfo { std::vector<std::string> p; int ov = -1; std::string label; };
 struct InstanceInfo { long long h = 0; std::string label; };
-struct StackFrame { std::string c, s; };
+struct StackFrame {
+  std::string c, s, m, file, origin, signature, role, confidence, source, reason;
+  int line = -1;
+  bool primary = false;
+};
 struct LogEntry { std::string text, cls, preview, direction, protocol; bool networkItem = false; std::vector<StackFrame> stack; };
 
 // ---- argument editor. Wire value per argument: {k:"skip"|"null"|"prim"|"str"|"obj", v?, h?}
